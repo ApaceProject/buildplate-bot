@@ -1,9 +1,11 @@
 # Quick deploy for Coolify (resource type: Docker Compose) and local runs.
 #
 # Coolify: create a Docker Compose resource from this repo, then paste the
-# .env.example values (filled in) into the resource's Environment tab —
-# Coolify writes them to an .env file next to this compose file, and the
-# env_file entry below feeds them to the container.
+# nine variables from .env.example (filled in: DISCORD_TOKEN,
+# ALLOWED_ROLE_ID, PUBLIC_CHANNEL_ID, PRIVATE_CHANNEL_ID, S3_ACCESS_KEY_ID,
+# S3_SECRET_ACCESS_KEY, S3_ENDPOINT, S3_BUCKET, BRANCH) into the resource's
+# Environment tab — Coolify writes them to an .env file next to this compose
+# file, and the env_file entry below feeds them to the container.
 #
 # Local: put your real .env next to this file, then:
 #   docker compose up -d --build

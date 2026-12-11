@@ -41,11 +41,18 @@ community page uses as the thumbnail. See the shared spec for the full format.
    1. generates a unique 6-character community ID (`XXX-XXX`),
    2. injects the `author` object (`name`, `discordId`, `avatarUrl`) into the
       file's metadata — every other zip entry stays byte-identical,
-   3. publishes the plate file and the thumbnail (see storage modes),
-   4. prepends the entry to `community/index.json` in the website repo
-      (newest first),
+   3. uploads the plate file and the thumbnail to the S3 bucket
+      (`<BRANCH>/files/<ID>.buildplate` and `<BRANCH>/files/<ID>.png`, omitted
+      when the plate has no preview),
+   4. prepends the entry to the community catalog `<BRANCH>/index.json` in
+      the same bucket (newest first) — entry URLs are absolute public URLs
+      (virtual-hosted style, e.g.
+      `https://apace-buildplates.s3.filebase.io/dev/files/1BF-1H9.buildplate`),
    5. edits the embed to Approved and DMs the author:
-      `Your buildplate "<name>" was approved! <SITE_BASE>community.html#<ID>`
+      `Your buildplate "<name>" was approved! <base>community.html#<ID>`
+      where `<base>` is the deployed website folder of `BRANCH`
+      (`main` → `https://apaceproject.github.io/`, otherwise
+      `https://apaceproject.github.io/<BRANCH>/`).
 
 ## Setup
 
@@ -75,41 +82,46 @@ its ID.
 
 ## Environment variables
 
-Copy `.env.example` to `.env` and fill it in. Never commit the real `.env`.
+The bot reads EXACTLY these nine variables and nothing else — no GitHub
+token, no storage switch. Copy `.env.example` to `.env` and fill it in.
+Never commit the real `.env`.
 
 | Variable | Meaning |
 | --- | --- |
-| `DISCORD_TOKEN` | Bot token. Required to start; not needed for `npm test` or `npm run check:b2`. |
+| `DISCORD_TOKEN` | Bot token. Required to start; not needed for `npm test` or `npm run check:s3`. |
 | `ALLOWED_ROLE_ID` | Curator role: submission right AND approve/reject right. |
 | `PUBLIC_CHANNEL_ID` | Public intake channel. |
 | `PRIVATE_CHANNEL_ID` | Private approval channel. |
-| `STORAGE` | `repo` (default) or `b2`. |
-| `GITHUB_TOKEN` | Token with write access to the website repo (Contents API). Needed in both storage modes — the index always lives in the repo. |
-| `WEBSITE_REPO` | Website repository, default `ApaceProject/ApaceProject.github.io`. |
-| `WEBSITE_BRANCH` | Branch the bot commits to, default `dev`. |
-| `SITE_BASE` | Public base URL of the site, default `https://apaceproject.github.io/dev/`. |
-| `MAX_FILE_BYTES` | Max accepted size in bytes, default `1048576` (1 MB). |
-| `B2_KEY_ID` | BackBlaze B2 key ID (only for `STORAGE=b2`). |
-| `B2_APPLICATION_KEY` | BackBlaze B2 application key (only for `STORAGE=b2`). |
-| `B2_BUCKET` | BackBlaze B2 bucket, default `apace-buildplates`. |
+| `S3_ACCESS_KEY_ID` | S3 access key (Filebase: Access Token). |
+| `S3_SECRET_ACCESS_KEY` | S3 secret key (Filebase: Secret key). |
+| `S3_ENDPOINT` | S3 endpoint, e.g. `https://s3.filebase.io`. |
+| `S3_BUCKET` | The bucket holding plates, thumbnails and the catalog, e.g. `apace-buildplates`. |
+| `BRANCH` | Deployment branch: S3 key prefix and website folder for the approval DM (`dev` or `main`). |
 
-## Storage modes
+## Storage
 
-- **`repo` (default)** — the bot commits directly into the website repository
-  via the GitHub REST Contents API: `community/files/<ID>.buildplate`,
-  `community/files/<ID>.png` (omitted when the plate has no preview), and the
-  updated `community/index.json`. Index entry URLs are site-relative paths.
-  Files are ≤ 1 MB by bot policy, which the Contents API handles fine, and the
-  `dev` push triggers the site's `sync-dev` workflow.
-- **`b2`** — the bot uploads to a BackBlaze B2 bucket (`apace-buildplates`)
-  at `plates/<ID>.buildplate` and `plates/<ID>.png` through the native B2 REST
-  API (no SDK), and still updates `community/index.json` in the repo — with
-  absolute B2 URLs in the entries. The bucket must be **public**
-  (`allPublic`). Note: creating a public bucket requires a BackBlaze account
-  with a payment method on file (`no_payment_history` accounts cannot create
-  public buckets), so this mode is off by default. Run
-  `npm run check:b2` to verify the credentials and report whether the
-  configured bucket exists and is public.
+Exactly one storage: an S3-compatible bucket (Filebase) via the AWS SDK
+(`@aws-sdk/client-s3`, path-style requests). The bot never talks to GitHub;
+everything it publishes lives in the bucket:
+
+```
+<BRANCH>/index.json              the community catalog (newest plate first)
+<BRANCH>/files/<ID>.buildplate   plate file (author injected)
+<BRANCH>/files/<ID>.png          thumbnail (extracted preview.png)
+```
+
+The website's Community page and the Apace panel download the catalog and
+the files anonymously from the bucket's public URLs:
+`https://<bucket>.<endpoint-host>/<BRANCH>/...` — so the bucket must be
+**publicly readable**.
+
+> **Filebase note:** on the free plan, public buckets are refused with
+> "Public buckets require a paid subscription". `npm run check:s3` reports
+> the current public-read status; once the plan allows it,
+> `npm run s3:public` flips the bucket to public-read (ACL) and re-checks.
+
+The 1 MB submission limit is a fixed policy (`src/config.js`,
+`MAX_FILE_BYTES`), not an environment variable.
 
 ## Running
 
@@ -138,7 +150,7 @@ environment always wins over a `.env` file (`src/config.js` merges both):
 The bot is a long-running outbound-only process — no ports, no ingress. A
 crash exits the container and `restart: unless-stopped` brings it back.
 Inside a running container, `docker compose exec buildplate-bot npm run
-check:b2` re-checks the BackBlaze credentials and bucket visibility.
+check:s3` re-checks the S3 credentials, the bucket and public readability.
 
 ## Tests
 
@@ -149,19 +161,19 @@ npm test
 Unit tests (node:test) run without network access and without a Discord
 token. They cover ID generation/normalization/collisions, the 1 MB limit,
 plate validation (valid fixture, missing metadata fields, corrupt zip),
-byte-identical author injection, the index update logic against a mocked
-GitHub Contents API (newest first, unknown fields preserved, 409 retry), the
-storage adapters, and the bot's exact reply texts.
+byte-identical author injection, the index update logic against a mocked S3
+client (newest first, unknown fields preserved), the S3 storage adapter and
+the public-URL derivation, and the bot's exact reply texts.
 
 ## Project layout
 
 ```
-src/config.js    .env loading + fail-fast validation
+src/config.js    .env loading + fail-fast validation (the nine variables)
 src/id.js        community IDs (XXX-XXX): generate, normalize, collision-check
 src/plate.js     .buildplate zip parsing, validation, preview, author injection
-src/github.js    GitHub Contents API client + community/index.json helpers
-src/b2.js        BackBlaze B2 native REST client
-src/storage.js   storage adapter switch (repo | b2)
+src/s3.js        S3-compatible client wrapper (AWS SDK) + public URLs
+src/storage.js   S3 storage: publish plates, thumbnails and <BRANCH>/index.json
 src/bot.js       the Discord client and the approval flow
-scripts/check-b2.js  B2 credential + bucket visibility check
+scripts/check-s3.js  S3 credentials, bucket and public-read check
+scripts/s3-public.js makes the bucket publicly readable (PutBucketAcl)
 ```

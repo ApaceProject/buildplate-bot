@@ -1,10 +1,22 @@
 // Configuration: a tiny .env loader (plain fs, no dotenv dependency) plus
 // fail-fast validation with clear English error messages.
 //
+// The bot reads EXACTLY these nine variables and nothing else:
+//
+//   DISCORD_TOKEN          bot token (only needed to actually start the bot)
+//   PUBLIC_CHANNEL_ID      public intake channel
+//   PRIVATE_CHANNEL_ID     private approval channel
+//   ALLOWED_ROLE_ID        the curator role
+//   S3_ACCESS_KEY_ID       S3 credentials (Filebase)
+//   S3_SECRET_ACCESS_KEY
+//   S3_ENDPOINT            e.g. https://s3.filebase.io
+//   S3_BUCKET              e.g. apace-buildplates
+//   BRANCH                 S3 key prefix + website folder, e.g. dev or main
+//
 // Required variables depend on the use case:
-//  - `npm start`       -> loadConfig() with the Discord token required.
-//  - `npm test`        -> tests build their own configs; no token needed.
-//  - `npm run check:b2`-> only the B2 credentials are required (see below).
+//  - `npm start`        -> loadConfig() with the Discord token required.
+//  - `npm test`         -> tests build their own configs; no token needed.
+//  - `npm run check:s3` -> loadS3Config(): only the five S3/branch vars.
 //
 // Precedence: real environment variables win over .env values, so a var can
 // be overridden without editing the file.
@@ -16,14 +28,40 @@ import { fileURLToPath } from 'node:url';
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const DEFAULT_ENV_PATH = path.join(REPO_ROOT, '.env');
 
-export const DEFAULTS = Object.freeze({
-  STORAGE: 'repo',
-  WEBSITE_REPO: 'ApaceProject/ApaceProject.github.io',
-  WEBSITE_BRANCH: 'dev',
-  SITE_BASE: 'https://apaceproject.github.io/dev/',
-  MAX_FILE_BYTES: '1048576',
-  B2_BUCKET: 'apace-buildplates',
-});
+/**
+ * Bot policy: the maximum accepted .buildplate size (1 MiB). Deliberately NOT
+ * configurable — the user-facing reply says "max 1 MB".
+ */
+export const MAX_FILE_BYTES = 1048576;
+
+/** The bot never touches GitHub; this is only where the website is hosted. */
+const SITE_ORIGIN = 'https://apaceproject.github.io';
+
+/**
+ * `BRANCH` is used as an S3 key prefix, so it must not contain a slash (or
+ * any character that needs special handling in a key / URL).
+ */
+const BRANCH_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+
+/** Names of the S3/branch variables (the only ones `check:s3` needs). */
+export const S3_VAR_NAMES = Object.freeze([
+  'S3_ACCESS_KEY_ID',
+  'S3_SECRET_ACCESS_KEY',
+  'S3_ENDPOINT',
+  'S3_BUCKET',
+  'BRANCH',
+]);
+
+/**
+ * Base URL of the deployed website for one branch. The approval DM links to
+ * `<base>community.html#<ID>`.
+ *
+ * @param {string} branch
+ * @returns {string} always ends with a slash
+ */
+export function siteBaseForBranch(branch) {
+  return branch === 'main' ? `${SITE_ORIGIN}/` : `${SITE_ORIGIN}/${branch}/`;
+}
 
 /**
  * Parses .env text into a key/value map. Supports blank lines, `#` comments,
@@ -78,6 +116,69 @@ function isBlank(value) {
   return value === undefined || value === null || String(value).trim() === '';
 }
 
+/** Trims a value, or returns null when blank. */
+function trimmed(value) {
+  return isBlank(value) ? null : String(value).trim();
+}
+
+/** True for a parseable absolute http:// or https:// URL with a host. */
+function isAbsoluteHttpUrl(value) {
+  try {
+    const url = new URL(value);
+    return (url.protocol === 'http:' || url.protocol === 'https:') && url.hostname !== '';
+  } catch {
+    return false;
+  }
+}
+
+/** Plain-English problem line for a list of missing variable names. */
+function missingMessage(names) {
+  return (
+    `Missing required environment variable(s): ${names.join(', ')}. ` +
+    'Fill them in your .env file (see .env.example).'
+  );
+}
+
+/**
+ * Validates the S3/branch part of the configuration (shared by validateConfig
+ * and loadS3Config). Appends plain-English problems for invalid values to
+ * `problems` and returns the typed values plus the names of missing variables
+ * (the caller decides how to report them, so one combined list is printed).
+ *
+ * @param {Record<string, string>} vars
+ * @param {string[]} problems
+ * @returns {{values: object, missing: string[]}}
+ */
+function validateS3Vars(vars, problems) {
+  const missing = S3_VAR_NAMES.filter((name) => isBlank(vars[name]));
+
+  const endpoint = trimmed(vars.S3_ENDPOINT);
+  if (endpoint !== null && !isAbsoluteHttpUrl(endpoint)) {
+    problems.push(
+      `S3_ENDPOINT must be an absolute http(s) URL like https://s3.filebase.io (got "${vars.S3_ENDPOINT}").`
+    );
+  }
+
+  const branch = trimmed(vars.BRANCH);
+  if (branch !== null && !BRANCH_PATTERN.test(branch)) {
+    problems.push(
+      `BRANCH must start with a letter or digit and may only contain letters, digits, ".", "_" and "-" ` +
+        `(no slashes — it is used as an S3 key prefix), e.g. "dev" (got "${vars.BRANCH}").`
+    );
+  }
+
+  return {
+    values: {
+      accessKeyId: trimmed(vars.S3_ACCESS_KEY_ID),
+      secretAccessKey: trimmed(vars.S3_SECRET_ACCESS_KEY),
+      endpoint,
+      bucket: trimmed(vars.S3_BUCKET),
+      branch,
+    },
+    missing,
+  };
+}
+
 /**
  * Validates raw variables and builds the typed config object.
  * Pure function (no fs) so tests can drive it directly.
@@ -88,88 +189,44 @@ function isBlank(value) {
  * @throws {Error} listing EVERY missing/invalid variable at once, in plain English
  */
 export function validateConfig(vars, { requireDiscordToken = true } = {}) {
-  const missing = [];
-  const missingToken = requireDiscordToken && isBlank(vars.DISCORD_TOKEN);
-  for (const name of ['ALLOWED_ROLE_ID', 'PUBLIC_CHANNEL_ID', 'PRIVATE_CHANNEL_ID']) {
-    if (isBlank(vars[name])) missing.push(name);
-  }
-
-  const storage = isBlank(vars.STORAGE) ? DEFAULTS.STORAGE : vars.STORAGE.trim().toLowerCase();
-  if (storage !== 'repo' && storage !== 'b2') {
-    throw new Error(`Invalid STORAGE "${vars.STORAGE}" — it must be either "repo" or "b2".`);
-  }
-
-  // The community index is always written to the website repo, so the GitHub
-  // token is required in BOTH storage modes (see the shared spec, section 4).
-  const githubTokenMissing = isBlank(vars.GITHUB_TOKEN);
-
-  const b2Required = storage === 'b2';
-  const b2Missing = [];
-  if (b2Required) {
-    for (const name of ['B2_KEY_ID', 'B2_APPLICATION_KEY']) {
-      if (isBlank(vars[name])) b2Missing.push(name);
-    }
-  }
-
   const problems = [];
-  if (missingToken) missing.push('DISCORD_TOKEN');
-  if (missing.length > 0) {
-    problems.push(
-      `Missing required environment variable(s): ${missing.join(', ')}. ` +
-        'Fill them in your .env file (see .env.example).'
-    );
-  }
-  if (githubTokenMissing) {
-    problems.push(
-      'Missing required environment variable GITHUB_TOKEN. ' +
-        'It needs write access to the website repo (Contents API) because the bot ' +
-        'commits community/index.json in every storage mode.'
-    );
-  }
-  if (b2Missing.length > 0) {
-    problems.push(
-      `STORAGE=b2 needs ${b2Missing.join(' and ')} (BackBlaze B2 credentials) in your .env file.`
-    );
-  }
+  const missing = [];
 
+  const discordIds = {};
   for (const name of ['ALLOWED_ROLE_ID', 'PUBLIC_CHANNEL_ID', 'PRIVATE_CHANNEL_ID']) {
-    if (!isBlank(vars[name]) && !/^\d+$/.test(vars[name].trim())) {
+    const value = trimmed(vars[name]);
+    if (value === null) {
+      missing.push(name);
+    } else if (!/^\d+$/.test(value)) {
       problems.push(`${name} must be a numeric Discord ID (got "${vars[name]}").`);
+    } else {
+      discordIds[name] = value;
     }
   }
+  if (requireDiscordToken && isBlank(vars.DISCORD_TOKEN)) missing.push('DISCORD_TOKEN');
 
-  const maxFileBytesRaw = isBlank(vars.MAX_FILE_BYTES) ? DEFAULTS.MAX_FILE_BYTES : vars.MAX_FILE_BYTES.trim();
-  const maxFileBytes = Number(maxFileBytesRaw);
-  if (!Number.isInteger(maxFileBytes) || maxFileBytes <= 0) {
-    problems.push(`MAX_FILE_BYTES must be a positive integer number of bytes (got "${maxFileBytesRaw}").`);
-  }
-
-  let siteBase = isBlank(vars.SITE_BASE) ? DEFAULTS.SITE_BASE : vars.SITE_BASE.trim();
-  if (!/^https?:\/\//i.test(siteBase)) {
-    problems.push(`SITE_BASE must be an absolute http(s) URL (got "${vars.SITE_BASE}").`);
-  } else {
-    if (!siteBase.endsWith('/')) siteBase += '/';
-  }
+  const { values: s3, missing: s3Missing } = validateS3Vars(vars, problems);
+  missing.push(...s3Missing);
+  if (missing.length > 0) problems.unshift(missingMessage(missing));
 
   if (problems.length > 0) {
     throw new Error(`Invalid configuration:\n  - ${problems.join('\n  - ')}`);
   }
 
+  const branch = s3.branch;
   return {
     discordToken: vars.DISCORD_TOKEN,
-    allowedRoleId: vars.ALLOWED_ROLE_ID.trim(),
-    publicChannelId: vars.PUBLIC_CHANNEL_ID.trim(),
-    privateChannelId: vars.PRIVATE_CHANNEL_ID.trim(),
-    storage,
-    githubToken: vars.GITHUB_TOKEN,
-    websiteRepo: isBlank(vars.WEBSITE_REPO) ? DEFAULTS.WEBSITE_REPO : vars.WEBSITE_REPO.trim(),
-    websiteBranch: isBlank(vars.WEBSITE_BRANCH) ? DEFAULTS.WEBSITE_BRANCH : vars.WEBSITE_BRANCH.trim(),
-    siteBase,
-    maxFileBytes,
-    b2: {
-      keyId: vars.B2_KEY_ID,
-      applicationKey: vars.B2_APPLICATION_KEY,
-      bucket: isBlank(vars.B2_BUCKET) ? DEFAULTS.B2_BUCKET : vars.B2_BUCKET.trim(),
+    allowedRoleId: discordIds.ALLOWED_ROLE_ID,
+    publicChannelId: discordIds.PUBLIC_CHANNEL_ID,
+    privateChannelId: discordIds.PRIVATE_CHANNEL_ID,
+    branch,
+    siteBase: siteBaseForBranch(branch),
+    maxFileBytes: MAX_FILE_BYTES,
+    s3: {
+      accessKeyId: s3.accessKeyId,
+      secretAccessKey: s3.secretAccessKey,
+      endpoint: s3.endpoint,
+      bucket: s3.bucket,
     },
   };
 }
@@ -184,28 +241,20 @@ export function loadConfig({ envPath = DEFAULT_ENV_PATH, requireDiscordToken = t
 }
 
 /**
- * Loads only what the B2 check script needs: the BackBlaze credentials.
- * Deliberately does NOT require the Discord token or the GitHub token.
+ * Loads only what the S3 check scripts need: the five S3/branch variables.
+ * Deliberately does NOT require the Discord variables.
  *
  * @param {{envPath?: string}} [options]
+ * @returns {{accessKeyId: string, secretAccessKey: string, endpoint: string, bucket: string, branch: string}}
  */
-export function loadB2Credentials({ envPath = DEFAULT_ENV_PATH } = {}) {
-  const vars = readEnv(envPath);
-  const missing = [];
-  for (const name of ['B2_KEY_ID', 'B2_APPLICATION_KEY']) {
-    if (isBlank(vars[name])) missing.push(name);
+export function loadS3Config({ envPath = DEFAULT_ENV_PATH } = {}) {
+  const problems = [];
+  const { values, missing } = validateS3Vars(readEnv(envPath), problems);
+  if (missing.length > 0) problems.unshift(missingMessage(missing));
+  if (problems.length > 0) {
+    throw new Error(`Invalid configuration:\n  - ${problems.join('\n  - ')}`);
   }
-  if (missing.length > 0) {
-    throw new Error(
-      `Missing required environment variable(s): ${missing.join(', ')}. ` +
-        'B2 credentials are needed to run this check (see .env.example).'
-    );
-  }
-  return {
-    keyId: vars.B2_KEY_ID,
-    applicationKey: vars.B2_APPLICATION_KEY,
-    bucket: isBlank(vars.B2_BUCKET) ? DEFAULTS.B2_BUCKET : vars.B2_BUCKET.trim(),
-  };
+  return values;
 }
 
-export { DEFAULT_ENV_PATH };
+export { DEFAULT_ENV_PATH, BRANCH_PATTERN };

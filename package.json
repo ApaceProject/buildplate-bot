@@ -8,12 +8,14 @@
   "scripts": {
     "start": "node src/bot.js",
     "test": "node --test test/*.test.js",
-    "check:b2": "node scripts/check-b2.js"
+    "check:s3": "node scripts/check-s3.js",
+    "s3:public": "node scripts/s3-public.js"
   },
   "engines": {
     "node": ">=20"
   },
   "dependencies": {
+    "@aws-sdk/client-s3": "^3.1189.0",
     "discord.js": "^14.16.3",
     "jszip": "^3.10.1"
   }

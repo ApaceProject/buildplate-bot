@@ -1,39 +1,74 @@
-// Storage adapters (shared spec, section 4): how an approved buildplate's
-// file, thumbnail and index entry reach the website.
+// Storage: how an approved buildplate's file, thumbnail and index entry reach
+// the website. There is exactly ONE storage: an S3-compatible bucket
+// (Filebase). The bot does not use GitHub at all.
 //
-//   repo (DEFAULT) — commit into the website repository via the GitHub REST
-//     Contents API:
-//       community/files/<ID>.buildplate   plate file (author injected)
-//       community/files/<ID>.png          thumbnail (extracted preview.png)
-//       community/index.json              the catalog
-//     Index entry URL fields are site-relative paths
-//     ("community/files/<ID>.buildplate").
+// Key layout — BRANCH is the prefix, so one bucket can serve several
+// deployments (dev, main, ...):
 //
-//   b2 — upload to the BackBlaze B2 bucket `apace-buildplates` (allPublic) at
-//     plates/<ID>.buildplate and plates/<ID>.png, then still update
-//     community/index.json in the repo, with ABSOLUTE B2 URLs in the entry.
+//   <BRANCH>/index.json              the community catalog (newest plate first)
+//   <BRANCH>/files/<ID>.buildplate   plate file (author injected)
+//   <BRANCH>/files/<ID>.png          thumbnail (extracted preview.png)
+//
+// Index entry URL fields are ABSOLUTE public URLs in virtual-hosted style:
+//   https://<bucket>.<endpoint-host>/<BRANCH>/files/<ID>.buildplate
+//
+// The S3 client is injectable (deps.s3) so tests run without network.
 
-import { createGitHubClient } from './github.js';
-import { createB2Client } from './b2.js';
+import { createS3Client, publicUrlFor } from './s3.js';
 import { normalizeId } from './id.js';
 
-export const STORAGE_MODES = ['repo', 'b2'];
+/** schemaVersion written by this bot (unknown top-level fields are preserved). */
+export const INDEX_SCHEMA_VERSION = 1;
 
-/** Directory inside the website repo holding community plate files. */
-export const REPO_FILES_DIR = 'community/files';
-/** Directory inside the B2 bucket holding community plate files. */
-export const B2_FILES_DIR = 'plates';
+/** Directory below the branch prefix holding the plate files and thumbnails. */
+export const FILES_DIR = 'files';
+
+/** Object key of the catalog for one branch. */
+export function indexKey(branch) {
+  return `${branch}/index.json`;
+}
+
+/** Object key of a plate file. */
+export function fileKey(branch, id) {
+  return `${branch}/${FILES_DIR}/${id}.buildplate`;
+}
+
+/** Object key of a plate thumbnail. */
+export function thumbnailKey(branch, id) {
+  return `${branch}/${FILES_DIR}/${id}.png`;
+}
 
 /**
- * Builds one community/index.json plate entry (shared spec, section 5).
+ * Prepend helper — pure, exported for tests.
+ *
+ * Builds the next index state: `entry` goes FIRST (newest approved first),
+ * every other plate entry and every unknown top-level field of the previous
+ * index is preserved untouched (forward compatibility: a future
+ * schemaVersion 2 file must survive a bot that only knows v1).
+ *
+ * @param {object} index the current index (may be missing plates/schemaVersion)
+ * @param {object} entry the new plate entry
+ * @returns {object} the new index
+ */
+export function addToIndex(index, entry) {
+  const previous = index === null || typeof index !== 'object' ? {} : index;
+  const plates = Array.isArray(previous.plates) ? previous.plates : [];
+  const next = { ...previous };
+  if (next.schemaVersion === undefined) next.schemaVersion = INDEX_SCHEMA_VERSION;
+  next.plates = [entry, ...plates];
+  return next;
+}
+
+/**
+ * Builds one index.json plate entry.
  * Pure function, exported for tests.
  *
  * @param {object} args
  * @param {string} args.id formatted community ID (`XXX-XXX`)
  * @param {{name: string, type: string, description: string, tags: string[], price?: number | null}} args.meta
  * @param {{name: string, discordId: string, avatarUrl: string}} args.author
- * @param {string} args.file file URL (site-relative or absolute)
- * @param {string | null} args.thumbnail thumbnail URL, or null
+ * @param {string} args.file absolute public URL of the plate file
+ * @param {string | null} args.thumbnail absolute public URL of the thumbnail, or null
  * @param {number} args.sizeBytes size of the published file in bytes
  */
 export function buildIndexEntry({ id, meta, author, file, thumbnail, sizeBytes }) {
@@ -53,46 +88,78 @@ export function buildIndexEntry({ id, meta, author, file, thumbnail, sizeBytes }
 }
 
 /**
- * Creates the storage adapter selected by config.storage.
- * Both `github` and `b2` clients are injectable for tests.
+ * Creates the S3 storage adapter.
  *
- * @param {object} config validated config (src/config.js)
- * @param {{github?: object, b2?: object}} [deps]
+ * @param {object} config validated config (src/config.js): uses config.branch
+ *        and config.s3 ({endpoint, bucket, ...})
+ * @param {{s3?: object}} [deps] injectable S3 wrapper (src/s3.js); built from
+ *        config.s3 when omitted
  */
 export function createStorage(config, deps = {}) {
-  const mode = config.storage;
-  if (!STORAGE_MODES.includes(mode)) {
-    throw new Error(`Unknown storage mode "${mode}" (expected ${STORAGE_MODES.join(' or ')}).`);
+  const branch = config.branch;
+  const s3Config = config.s3;
+  if (typeof branch !== 'string' || branch === '') {
+    throw new Error('createStorage needs config.branch (the S3 key prefix).');
   }
-  const github =
-    deps.github ??
-    createGitHubClient({
-      token: config.githubToken,
-      repo: config.websiteRepo,
-      branch: config.websiteBranch,
-    });
-  const b2 = deps.b2 ?? (mode === 'b2' ? createB2Client(config.b2) : null);
+  if (!s3Config || typeof s3Config.endpoint !== 'string' || typeof s3Config.bucket !== 'string') {
+    throw new Error('createStorage needs config.s3 with an endpoint and a bucket.');
+  }
+  const s3 = deps.s3 ?? createS3Client(s3Config);
+
+  const filesPrefix = `${branch}/${FILES_DIR}/`;
+
+  /** Serializes index read-modify-write cycles inside this process, so two
+   *  approvals racing each other cannot overwrite one another's entry. */
+  let indexWriteTail = Promise.resolve();
+  function withIndexLock(task) {
+    const run = indexWriteTail.then(task);
+    indexWriteTail = run.catch(() => {});
+    return run;
+  }
 
   /**
-   * IDs already in use, for uniqueness checks before approving:
-   * the community index (both modes) plus, in b2 mode, the bucket listing
-   * (stray files that never made it into the index).
+   * Reads the catalog. A missing index.json (404) starts as an empty catalog.
+   *
+   * @returns {Promise<object>}
+   */
+  async function getIndex() {
+    const object = await s3.getObject({ key: indexKey(branch) });
+    if (object === null) return { schemaVersion: INDEX_SCHEMA_VERSION, plates: [] };
+    const index = JSON.parse(object.body.toString('utf8'));
+    if (index === null || typeof index !== 'object' || Array.isArray(index)) {
+      throw new Error(`${indexKey(branch)} does not contain a JSON object.`);
+    }
+    return index;
+  }
+
+  /** Writes the catalog back (pretty-printed JSON + trailing newline). */
+  async function putIndex(index) {
+    await s3.putObject({
+      key: indexKey(branch),
+      body: Buffer.from(`${JSON.stringify(index, null, 2)}\n`, 'utf8'),
+      contentType: 'application/json',
+    });
+  }
+
+  /**
+   * IDs already in use, for uniqueness checks before approving: the catalog
+   * entries plus stray objects under <BRANCH>/files/ (files that never made
+   * it into the index), deduplicated by normalized ID.
    *
    * @returns {Promise<string[]>} raw ID strings in any display form
    */
   async function listUsedIds() {
-    const { index } = await github.getIndex();
+    const index = await getIndex();
     const ids = (index.plates ?? []).map((plate) => plate.id).filter((id) => id !== undefined);
-    if (mode === 'b2') {
-      const names = await b2.listFileNames({ prefix: `${B2_FILES_DIR}/` });
-      const seen = new Set(ids.map((id) => normalizeId(id)));
-      for (const name of names) {
-        const id = name.startsWith(`${B2_FILES_DIR}/`) ? name.slice(B2_FILES_DIR.length + 1).replace(/\.(buildplate|png)$/, '') : null;
-        const normalized = normalizeId(id);
-        if (normalized !== null && !seen.has(normalized)) {
-          seen.add(normalized);
-          ids.push(id);
-        }
+    const seen = new Set(ids.map((id) => normalizeId(id)));
+    for (const key of await s3.listKeys({ prefix: filesPrefix })) {
+      // "<ID>.buildplate" or "<ID>.png" -> "<ID>"; anything else is ignored
+      // by normalizeId below.
+      const id = key.slice(filesPrefix.length).replace(/\.(buildplate|png)$/, '');
+      const normalized = normalizeId(id);
+      if (normalized !== null && !seen.has(normalized)) {
+        seen.add(normalized);
+        ids.push(id);
       }
     }
     return ids;
@@ -110,27 +177,15 @@ export function createStorage(config, deps = {}) {
    * @returns {Promise<{fileUrl: string, thumbnailUrl: string | null}>}
    */
   async function publish({ id, plateBuffer, previewBuffer, meta, author }) {
-    let file;
-    let thumbnail;
+    const plateKey = fileKey(branch, id);
+    await s3.putObject({ key: plateKey, body: plateBuffer, contentType: 'application/zip' });
+    const file = publicUrlFor(s3Config.endpoint, s3Config.bucket, plateKey);
 
-    if (mode === 'repo') {
-      file = `${REPO_FILES_DIR}/${id}.buildplate`;
-      thumbnail = previewBuffer === null ? null : `${REPO_FILES_DIR}/${id}.png`;
-      await github.putFile(file, plateBuffer, `community: add buildplate file ${id}`);
-      if (previewBuffer !== null) {
-        await github.putFile(thumbnail, previewBuffer, `community: add buildplate thumbnail ${id}`);
-      }
-    } else {
-      const plateName = `${B2_FILES_DIR}/${id}.buildplate`;
-      await b2.uploadFile({ fileName: plateName, data: plateBuffer, contentType: 'application/zip' });
-      file = await b2.publicUrl(plateName);
-      if (previewBuffer === null) {
-        thumbnail = null;
-      } else {
-        const thumbName = `${B2_FILES_DIR}/${id}.png`;
-        await b2.uploadFile({ fileName: thumbName, data: previewBuffer, contentType: 'image/png' });
-        thumbnail = await b2.publicUrl(thumbName);
-      }
+    let thumbnail = null;
+    if (previewBuffer !== null) {
+      const previewKey = thumbnailKey(branch, id);
+      await s3.putObject({ key: previewKey, body: previewBuffer, contentType: 'image/png' });
+      thumbnail = publicUrlFor(s3Config.endpoint, s3Config.bucket, previewKey);
     }
 
     const entry = buildIndexEntry({
@@ -141,10 +196,15 @@ export function createStorage(config, deps = {}) {
       thumbnail,
       sizeBytes: plateBuffer.length,
     });
-    await github.updateIndex(entry);
+
+    // Read-modify-write the catalog (serialized, see withIndexLock).
+    await withIndexLock(async () => {
+      const index = await getIndex();
+      await putIndex(addToIndex(index, entry));
+    });
 
     return { fileUrl: file, thumbnailUrl: thumbnail };
   }
 
-  return { mode, listUsedIds, publish };
+  return { branch, bucket: s3Config.bucket, listUsedIds, publish };
 }

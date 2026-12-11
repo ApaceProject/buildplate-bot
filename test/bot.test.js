@@ -13,6 +13,7 @@ import {
   formatBytes,
   hasCuratorRole,
 } from '../src/bot.js';
+import { siteBaseForBranch } from '../src/config.js';
 
 test('the size-limit reply is exactly the spec text', () => {
   assert.equal(REPLY_TOO_BIG, 'File too big (max 1 MB).');
@@ -24,14 +25,21 @@ test('refusals are polite and role-related', () => {
   assert.match(REPLY_BUTTON_NO_ROLE, /only curators/i);
 });
 
-test('buildApprovalDm matches the spec DM exactly', () => {
+test('buildApprovalDm matches the spec DM exactly (dev branch)', () => {
   assert.equal(
-    buildApprovalDm('The Ruined Shrine', '1BF-1H9', 'https://apaceproject.github.io/dev/'),
+    buildApprovalDm('The Ruined Shrine', '1BF-1H9', siteBaseForBranch('dev')),
     'Your buildplate "The Ruined Shrine" was approved! https://apaceproject.github.io/dev/community.html#1BF-1H9'
   );
 });
 
-test('buildApprovalDm adds the missing trailing slash of SITE_BASE', () => {
+test('buildApprovalDm links the site root for the main branch', () => {
+  assert.equal(
+    buildApprovalDm('The Ruined Shrine', '1BF-1H9', siteBaseForBranch('main')),
+    'Your buildplate "The Ruined Shrine" was approved! https://apaceproject.github.io/community.html#1BF-1H9'
+  );
+});
+
+test('buildApprovalDm adds the missing trailing slash of the site base', () => {
   assert.equal(
     buildApprovalDm('X', 'AAA-111', 'https://example.org/dev'),
     'Your buildplate "X" was approved! https://example.org/dev/community.html#AAA-111'

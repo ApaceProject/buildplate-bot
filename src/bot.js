@@ -4,7 +4,7 @@
 //   1. A member posts a message with a `.buildplate` attachment in the public
 //      intake channel.
 //        - No curator role            -> polite refusal (no file processing).
-//        - Attachment > MAX_FILE_BYTES -> reply exactly: "File too big (max 1 MB)."
+//        - Attachment > 1 MiB (fixed)  -> reply exactly: "File too big (max 1 MB)."
 //        - Invalid zip / bad metadata  -> say what is wrong.
 //   2. Valid -> reply "Awaiting approval…" (with the plate name) and post a
 //      review embed in the private approval channel: thumbnail (preview.png
@@ -13,9 +13,13 @@
 //   3. Reject -> a modal with one optional "Rejection reason" text input.
 //      Edit the embed to Rejected; DM the author the reason when given.
 //   4. Approve -> unique community ID -> inject `author` into the plate
-//      metadata (other zip entries byte-identical) -> publish file+thumbnail
-//      (storage adapter) -> update community/index.json -> edit the embed to
-//      Approved -> DM the author the approval link.
+//      metadata (other zip entries byte-identical) -> upload the file and the
+//      thumbnail to the S3 bucket (<BRANCH>/files/<ID>.buildplate and .png)
+//      -> prepend the entry to <BRANCH>/index.json in the same bucket -> edit
+//      the embed to Approved -> DM the author the approval link.
+//
+// Storage: a single S3-compatible bucket (Filebase). The bot never talks to
+// GitHub — the catalog index.json lives in the bucket too (src/storage.js).
 //
 // Invariant: the bot NEVER renames channels, edits permissions or topics, or
 // deletes user messages — it only sends its own messages and interactions.
@@ -41,7 +45,7 @@ import { generateUniqueId } from './id.js';
 import { validatePlate, injectAuthor } from './plate.js';
 import { createStorage } from './storage.js';
 
-/** Exact reply for oversized submissions (fixed by the spec). */
+/** Exact reply for oversized submissions (fixed by the spec; limit: 1 MiB). */
 export const REPLY_TOO_BIG = 'File too big (max 1 MB).';
 /** Polite refusal for members without the curator role. */
 export const REPLY_NO_ROLE = 'Sorry — only curators can submit buildplates here.';
@@ -50,7 +54,9 @@ export const REPLY_BUTTON_NO_ROLE = 'Only curators can review buildplates.';
 
 /**
  * The approval DM, exactly as specified:
- * `Your buildplate "<name>" was approved! <SITE_BASE>community.html#<ID>`
+ * `Your buildplate "<name>" was approved! <base>community.html#<ID>`
+ * where <base> is the website folder of the deployed branch
+ * (config.siteBase, see siteBaseForBranch in src/config.js).
  */
 export function buildApprovalDm(name, id, siteBase) {
   const base = siteBase.endsWith('/') ? siteBase : `${siteBase}/`;
@@ -98,7 +104,7 @@ const COLORS = {
  * pure helpers above without a token or a client.
  *
  * @param {object} [config] pre-loaded config (defaults to loadConfig(), which
- *        requires DISCORD_TOKEN — tests and check:b2 never call this)
+ *        requires DISCORD_TOKEN — tests and the S3 check scripts never call this)
  */
 export async function startBot(config = loadConfig()) {
   const storage = createStorage(config);
@@ -151,7 +157,7 @@ export async function startBot(config = loadConfig()) {
   }
 
   client.once(Events.ClientReady, (ready) => {
-    console.log(`[bot] Logged in as ${ready.user.tag} (storage: ${storage.mode}).`);
+    console.log(`[bot] Logged in as ${ready.user.tag} (S3 bucket ${storage.bucket}, prefix ${storage.branch}/).`);
   });
 
   client.on(Events.MessageCreate, async (message) => {
