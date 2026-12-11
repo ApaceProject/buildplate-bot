@@ -26,16 +26,25 @@ community page uses as the thumbnail. See the shared spec for the full format.
    - Files over 1 MB get the exact reply: `File too big (max 1 MB).`
    - Invalid zips, a missing metadata entry, or missing
      description/tags/type are reported as a reply.
+   - Byte-identical duplicates are refused: identity is the plate's CONTENT
+     (the `.buildplate` file name never counts), so a submission whose
+     bytes already sit in the catalog — or already await review — gets a
+     reply linking the existing entry, and nothing is reviewed twice.
 2. **Review** — the bot replies `Awaiting approval… "<name>"` on the intake
    channel and posts an embed to the private approval channel
-   (`PRIVATE_CHANNEL_ID`): thumbnail (the embedded `preview.png`), name, type,
+   (`PRIVATE_CHANNEL_ID`): the `preview.png` rendered INSIDE the embed (it
+   rides along as the message upload, referenced as
+   `attachment://preview.png`, so it shows exactly once), name, type,
    description, tags, author mention + Discord ID, file size, and
    **Approve** / **Reject** buttons. The buttons are gated to the curator
    role — the only role gate in the whole flow.
 3. **Reject** — opens a modal with one optional text input, "Rejection
    reason". The embed is edited to Rejected and, when a reason was given, the
    author gets a DM with that reason.
-4. **Approve** — the bot:
+4. **Approve** — the curator gets instant feedback: an ephemeral
+   `Publishing to the catalog…` note, grayed-out buttons and a
+   `Publishing…` embed footer while the GitHub round trip runs (on failure
+   the buttons come back live for a retry). The bot:
    1. generates a unique 6-character community ID (`XXX-XXX`),
    2. injects the `author` object (`name`, `discordId`, `avatarUrl`) into the
       file's metadata — every other zip entry stays byte-identical,
@@ -46,6 +55,9 @@ community page uses as the thumbnail. See the shared spec for the full format.
       branch (newest first) — entry URLs are absolute raw URLs
       (e.g.
       `https://raw.githubusercontent.com/ApaceProject/buildplates/dev/files/1BF-1H9.buildplate`),
+      and the entry records the plate's two content fingerprints
+      (`sha256` of the published file, `sourceSha256` of the submitted
+      bytes) so a byte-identical resubmission is recognized later,
    5. edits the embed to Approved and DMs the author:
       `Your buildplate "<name>" was approved! <base>community.html#<ID>`
       where `<base>` is the deployed website folder of `BRANCH`
@@ -126,6 +138,14 @@ Index entry URL fields are **absolute raw URLs**:
 — the repository is public, so the website and the panel download the
 catalog and the files without any token.
 
+Every entry also carries two content fingerprints for duplicate prevention
+(`sha256` of the published file bytes and `sourceSha256` of the submitted
+bytes — approving rewrites the metadata to inject the author, so the two
+differ). At intake the bot fingerprints the submission and refuses
+duplicates of ANY entry matching either hash; entries published before the
+fingerprints existed are hashed from their published file once per process
+(a lazy, size-prefiltered download). Readers ignore the extra fields.
+
 Check the whole setup any time with:
 
 ```bash
@@ -181,20 +201,24 @@ npm test
 Unit tests (node:test) run without network access and without a Discord
 token. They cover ID generation/normalization/collisions, the 1 MB limit,
 plate validation (valid fixture, missing metadata fields, corrupt zip),
-byte-identical author injection, the GitHub Contents API client against a
+byte-identical author injection, content fingerprints and duplicate
+detection (either hash matches, legacy entries hashed once, size
+prefilter, failed downloads), the GitHub Contents API client against a
 mocked fetch (newest-first index updates with one conflict retry, sha
 handling, branch field in every PUT), the catalog storage adapter against an
-injected fake client (exact paths and commit messages, absolute raw URLs),
-and the bot's exact reply texts.
+injected fake client (exact paths and commit messages, absolute raw URLs,
+fingerprinted entries), and the bot's exact reply texts.
 
 ## Project layout
 
 ```
 src/config.js    .env loading + fail-fast validation (the seven variables)
 src/id.js        community IDs (XXX-XXX): generate, normalize, collision-check
+src/hash.js      content fingerprints (sha256Hex) — duplicate prevention
 src/plate.js     .buildplate zip parsing, validation, preview, author injection
 src/github.js    GitHub Contents API client + raw public URLs
 src/storage.js   catalog storage: publish plates, thumbnails and index.json
+                 (fingerprinted entries + duplicate lookup)
 src/bot.js       the Discord client and the approval flow
 scripts/check-gh.js  GitHub token, repository, branch and write round-trip check
 ```

@@ -4,6 +4,14 @@
 // used exactly like a bucket. The bot is the only writer; the website's
 // Community page and the Apace panel read the repository anonymously.
 //
+// Duplicate prevention: every published entry carries two content
+// fingerprints (sha256Hex, src/hash.js) — `sha256` of the PUBLISHED file
+// bytes and `sourceSha256` of the SUBMITTED bytes (approving rewrites the
+// metadata to inject the author, so the two differ). findDuplicate() scans
+// the catalog for either fingerprint; entries published before
+// fingerprints existed are covered by hashing their published file once per
+// process (a lazy download, size-prefiltered).
+//
 // Path layout — BRANCH is the commit target, so one repository can serve
 // several deployments (dev, main, ...) and there is NO branch prefix inside
 // the repo paths (exactly like the old key prefix, which also never appeared
@@ -18,14 +26,8 @@
 //
 // The GitHub client is injectable (deps.github) so tests run without network.
 
-import {
-  addToIndex,
-  createGitHubClient,
-  FILES_DIR,
-  INDEX_PATH,
-  INDEX_SCHEMA_VERSION,
-  rawUrlFor,
-} from './github.js';
+import { addToIndex, createGitHubClient, FILES_DIR, INDEX_PATH, INDEX_SCHEMA_VERSION, rawUrlFor } from './github.js';
+import { sha256Hex } from './hash.js';
 import { normalizeId } from './id.js';
 
 // Re-exported so the storage module keeps its public surface in one place.
@@ -52,8 +54,11 @@ export function thumbnailPath(id) {
  * @param {string} args.file absolute public raw URL of the plate file
  * @param {string | null} args.thumbnail absolute public raw URL of the thumbnail, or null
  * @param {number} args.sizeBytes size of the published file in bytes
+ * @param {string} args.sha256 content fingerprint of the PUBLISHED file bytes
+ * @param {string} args.sourceSha256 content fingerprint of the SUBMITTED bytes
+ *        (before the author injection) — see src/hash.js
  */
-export function buildIndexEntry({ id, meta, author, file, thumbnail, sizeBytes }) {
+export function buildIndexEntry({ id, meta, author, file, thumbnail, sizeBytes, sha256, sourceSha256 }) {
   return {
     id,
     name: meta.name,
@@ -65,6 +70,8 @@ export function buildIndexEntry({ id, meta, author, file, thumbnail, sizeBytes }
     file,
     thumbnail,
     sizeBytes,
+    sha256,
+    sourceSha256,
     approvedAt: new Date().toISOString(),
   };
 }
@@ -74,7 +81,8 @@ export function buildIndexEntry({ id, meta, author, file, thumbnail, sizeBytes }
  *
  * @param {object} config validated config (src/config.js): uses
  *        config.githubToken, config.githubRepo ("owner/name") and config.branch
- * @param {{github?: object}} [deps] injectable GitHub client (src/github.js);
+ * @param {{github?: object, fetchImpl?: typeof fetch}} [deps] injectable GitHub
+ *        client (src/github.js) and fetch for the legacy duplicate lookups;
  *        built from config when omitted
  */
 export function createStorage(config, deps = {}) {
@@ -87,6 +95,13 @@ export function createStorage(config, deps = {}) {
     throw new Error('createStorage needs config.githubRepo ("owner/name").');
   }
   const github = deps.github ?? createGitHubClient({ token: config.githubToken, repo, branch });
+  const fetchImpl = deps.fetchImpl ?? fetch;
+
+  // Content fingerprints of LEGACY catalog entries (published before
+  // fingerprints were recorded in the index) — hashed from the published
+  // file on first need, then cached for this process: entry id -> hex sha
+  // (null after a failed download, so one warning per entry, no hammering).
+  const legacyShas = new Map();
 
   /** Serializes index read-modify-write cycles inside this process, so two
    *  approvals racing each other cannot overwrite one another's entry. */
@@ -122,6 +137,72 @@ export function createStorage(config, deps = {}) {
   }
 
   /**
+   * Looks for an EXISTING catalog entry whose CONTENT is identical to a
+   * fresh submission (shared spec: identity is the plate's bytes — the
+   * .buildplate file NAME never matters).
+   *
+   * Two fingerprints per entry, because approving rewrites the metadata
+   * when the author is injected:
+   *  - entry.sha256       hash of the PUBLISHED file bytes — catches
+   *                       re-submitting a plate downloaded from the catalog;
+   *  - entry.sourceSha256 hash of the SUBMITTED bytes — catches re-uploading
+   *                       the original export (even under a different name).
+   * Matching either means the exact content is already in the catalog.
+   *
+   * Legacy entries (published before fingerprints were recorded) are
+   * covered by hashing their published file once per process — a lazy,
+   * size-prefiltered download, skipped entirely when the byte size cannot
+   * match. Newest entries are checked first; the first match wins.
+   *
+   * @param {string} sha sha256Hex of the new submission
+   * @param {number} sizeBytes its byte length (the legacy size pre-filter)
+   * @returns {Promise<object | null>} the matching index entry, or null
+   */
+  async function findDuplicate(sha, sizeBytes) {
+    const plates = (await github.getIndex()).plates ?? [];
+
+    for (const plate of plates) {
+      if (plate?.sha256 === sha || plate?.sourceSha256 === sha) return plate;
+    }
+
+    for (const plate of plates) {
+      if (plate === null || typeof plate !== 'object') continue;
+      if (typeof plate.sha256 === 'string') continue; // fingerprinted already
+      if (typeof plate.file !== 'string') continue; // nothing to download
+      if (typeof plate.sizeBytes === 'number' && plate.sizeBytes !== sizeBytes) continue;
+      const known = await legacySha(plate);
+      if (known === sha) return plate;
+    }
+    return null;
+  }
+
+  /**
+   * Content fingerprint of one legacy entry's published file — downloaded
+   * at most once per process and cached (null on failure).
+   *
+   * @param {object} plate a catalog entry without fingerprints
+   * @returns {Promise<string | null>}
+   */
+  async function legacySha(plate) {
+    const key = String(plate.id ?? plate.file);
+    if (legacyShas.has(key)) return legacyShas.get(key);
+
+    let sha = null;
+    try {
+      const response = await fetchImpl(plate.file);
+      if (response.ok) {
+        sha = sha256Hex(Buffer.from(await response.arrayBuffer()));
+      } else {
+        console.warn(`[storage] Duplicate check skipped ${plate.file} (HTTP ${response.status}).`);
+      }
+    } catch (error) {
+      console.warn(`[storage] Duplicate check skipped ${plate.file} (${error.message}).`);
+    }
+    legacyShas.set(key, sha);
+    return sha;
+  }
+
+  /**
    * Publishes one approved buildplate (file + thumbnail + index entry) to
    * the catalog repository, as commits on the configured branch.
    *
@@ -131,9 +212,15 @@ export function createStorage(config, deps = {}) {
    * @param {Buffer | null} args.previewBuffer extracted preview.png, or null
    * @param {{name: string, type: string, description: string, tags: string[], price?: number | null}} args.meta
    * @param {{name: string, discordId: string, avatarUrl: string}} args.author
+   * @param {string} args.sourceSha256 sha256Hex of the SUBMITTED bytes (before
+   *        the author injection) — recorded so the exact same upload is
+   *        recognized as a duplicate later
    * @returns {Promise<{fileUrl: string, thumbnailUrl: string | null}>}
    */
-  async function publish({ id, plateBuffer, previewBuffer, meta, author }) {
+  async function publish({ id, plateBuffer, previewBuffer, meta, author, sourceSha256 }) {
+    if (typeof sourceSha256 !== 'string' || sourceSha256 === '') {
+      throw new Error('publish needs sourceSha256 (sha256Hex of the submitted bytes, src/hash.js).');
+    }
     const platePath = filePath(id);
     await github.putFile(platePath, plateBuffer, `community: add buildplate file ${id}`);
     const file = rawUrlFor(repo, branch, platePath);
@@ -152,6 +239,8 @@ export function createStorage(config, deps = {}) {
       file,
       thumbnail,
       sizeBytes: plateBuffer.length,
+      sha256: sha256Hex(plateBuffer),
+      sourceSha256,
     });
 
     // Read-modify-write the catalog (serialized in-process, see withIndexLock).
@@ -160,5 +249,5 @@ export function createStorage(config, deps = {}) {
     return { fileUrl: file, thumbnailUrl: thumbnail };
   }
 
-  return { repo, branch, listUsedIds, publish };
+  return { repo, branch, listUsedIds, publish, findDuplicate };
 }

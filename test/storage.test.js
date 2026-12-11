@@ -15,10 +15,12 @@ import {
   FILES_DIR,
 } from '../src/storage.js';
 import { addToIndex } from '../src/github.js';
+import { sha256Hex } from '../src/hash.js';
 
 const REPO = 'ApaceProject/buildplates';
 
 const PLATE = Buffer.from('the plate bytes (with author injected)');
+const SOURCE = Buffer.from('the submitted bytes (before the author injection)');
 const PREVIEW = Buffer.from('png bytes');
 
 const META = {
@@ -104,6 +106,8 @@ test('buildIndexEntry fills every catalog field', () => {
     file: 'https://raw.githubusercontent.com/ApaceProject/buildplates/dev/files/1BF-1H9.buildplate',
     thumbnail: 'https://raw.githubusercontent.com/ApaceProject/buildplates/dev/files/1BF-1H9.png',
     sizeBytes: 874123,
+    sha256: sha256Hex(PLATE),
+    sourceSha256: sha256Hex(SOURCE),
   });
   assert.deepEqual(Object.keys(entry), [
     'id',
@@ -116,10 +120,14 @@ test('buildIndexEntry fills every catalog field', () => {
     'file',
     'thumbnail',
     'sizeBytes',
+    'sha256',
+    'sourceSha256',
     'approvedAt',
   ]);
   assert.equal(entry.price, 120);
   assert.equal(entry.sizeBytes, 874123);
+  assert.equal(entry.sha256, sha256Hex(PLATE));
+  assert.equal(entry.sourceSha256, sha256Hex(SOURCE));
   assert.match(entry.approvedAt, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/); // ISO 8601 UTC
   // A missing price becomes null ("Free"/unset).
   assert.equal(
@@ -130,6 +138,8 @@ test('buildIndexEntry fills every catalog field', () => {
       file: 'f',
       thumbnail: null,
       sizeBytes: 1,
+      sha256: 'a',
+      sourceSha256: 'b',
     }).price,
     null
   );
@@ -149,6 +159,7 @@ test('publish commits plate + thumbnail + index with exact paths and messages', 
     previewBuffer: PREVIEW,
     meta: META,
     author: AUTHOR,
+    sourceSha256: sha256Hex(SOURCE),
   });
 
   // File and thumbnail go first, with the exact commit messages.
@@ -183,6 +194,8 @@ test('publish commits plate + thumbnail + index with exact paths and messages', 
         file: 'https://raw.githubusercontent.com/ApaceProject/buildplates/dev/files/1BF-1H9.buildplate',
         thumbnail: 'https://raw.githubusercontent.com/ApaceProject/buildplates/dev/files/1BF-1H9.png',
         sizeBytes: PLATE.length,
+        sha256: sha256Hex(PLATE),
+        sourceSha256: sha256Hex(SOURCE),
         approvedAt: index.plates[0].approvedAt,
       },
     ],
@@ -210,6 +223,7 @@ test('a missing index is created as { schemaVersion: 1, plates: [entry] }', asyn
     previewBuffer: null,
     meta: META,
     author: AUTHOR,
+    sourceSha256: sha256Hex(SOURCE),
   });
 
   assert.equal(github.calls.updateIndex.length, 1); // the catalog entry (client reads the index itself)
@@ -229,6 +243,7 @@ test('publish without a preview commits only the plate and sets thumbnail null',
     previewBuffer: null,
     meta: META,
     author: AUTHOR,
+    sourceSha256: sha256Hex(SOURCE),
   });
 
   assert.deepEqual(
@@ -255,6 +270,7 @@ test('publish prepends to an existing index and preserves unknown top-level fiel
     previewBuffer: PREVIEW,
     meta: META,
     author: AUTHOR,
+    sourceSha256: sha256Hex(SOURCE),
   });
 
   const index = storedIndex(github);
@@ -276,6 +292,7 @@ test('publish on the main branch uses the same repo paths and /main/ raw URLs', 
     previewBuffer: PREVIEW,
     meta: META,
     author: AUTHOR,
+    sourceSha256: sha256Hex(SOURCE),
   });
 
   assert.deepEqual(
@@ -311,6 +328,131 @@ test('listUsedIds also reads stray files under files/ (deduplicated)', async () 
 
 test('listUsedIds on an empty catalog (no index, no files) returns nothing', async () => {
   assert.deepEqual(await makeStorage(fakeGitHub()).listUsedIds(), []);
+});
+
+// -------------------------------------------------------------- findDuplicate
+
+test('findDuplicate matches either fingerprint of a fingerprinted entry', async () => {
+  const plate = {
+    id: '1BF-1H9',
+    name: 'The Ruined Shrine',
+    sha256: sha256Hex(PLATE), // the published (author-injected) bytes
+    sourceSha256: sha256Hex(SOURCE), // the submitted bytes
+  };
+  const storage = makeStorage(fakeGitHub({ index: { schemaVersion: 1, plates: [plate] } }));
+
+  // Re-submitting the file downloaded from the catalog matches sha256.
+  const byPublished = await storage.findDuplicate(sha256Hex(PLATE), PLATE.length);
+  assert.deepEqual(byPublished, plate);
+  // Re-uploading the original export (any file name) matches sourceSha256.
+  const bySource = await storage.findDuplicate(sha256Hex(SOURCE), SOURCE.length);
+  assert.deepEqual(bySource, plate);
+  // Different content, same size, no fingerprint match -> not a duplicate.
+  assert.equal(await storage.findDuplicate(sha256Hex(Buffer.alloc(PLATE.length)), PLATE.length), null);
+});
+
+test('findDuplicate returns null on an empty or unmatched catalog', async () => {
+  assert.equal(await makeStorage(fakeGitHub()).findDuplicate(sha256Hex(SOURCE), SOURCE.length), null);
+  const other = { id: 'ZZZ-999', name: 'Other', sha256: sha256Hex(Buffer.from('other')) };
+  assert.equal(
+    await makeStorage(fakeGitHub({ index: { schemaVersion: 1, plates: [other] } })).findDuplicate(
+      sha256Hex(SOURCE),
+      SOURCE.length
+    ),
+    null
+  );
+});
+
+test('findDuplicate fingerprints legacy files (no index fingerprints) once per process', async () => {
+  const published = Buffer.from('the legacy published bytes');
+  const plate = {
+    id: 'OLD-001',
+    name: 'Old plate',
+    file: 'https://raw.githubusercontent.com/ApaceProject/buildplates/dev/files/OLD-001.buildplate',
+    sizeBytes: published.length,
+  };
+  let downloads = 0;
+  const fetchImpl = async (url) => {
+    downloads++;
+    assert.equal(url, plate.file);
+    return { ok: true, arrayBuffer: async () => published };
+  };
+  const storage = createStorage(
+    makeConfig('dev'),
+    { github: fakeGitHub({ index: { schemaVersion: 1, plates: [plate] } }), fetchImpl }
+  );
+
+  // The legacy entry has no fingerprints, so its published file is hashed
+  // once and cached.
+  assert.deepEqual(await storage.findDuplicate(sha256Hex(published), published.length), plate);
+  assert.equal(downloads, 1);
+  assert.deepEqual(await storage.findDuplicate(sha256Hex(published), published.length), plate); // cached
+  assert.equal(downloads, 1);
+  assert.equal(await storage.findDuplicate(sha256Hex(SOURCE), SOURCE.length), null);
+  assert.equal(downloads, 1);
+});
+
+test('findDuplicate skips the legacy download when the size cannot match', async () => {
+  const plate = {
+    id: 'OLD-001',
+    name: 'Old plate',
+    file: 'https://raw.githubusercontent.com/ApaceProject/buildplates/dev/files/OLD-001.buildplate',
+    sizeBytes: 9999,
+  };
+  let downloads = 0;
+  const fetchImpl = async () => {
+    downloads++;
+    return { ok: true, arrayBuffer: async () => Buffer.alloc(0) };
+  };
+  const storage = createStorage(
+    makeConfig('dev'),
+    { github: fakeGitHub({ index: { schemaVersion: 1, plates: [plate] } }), fetchImpl }
+  );
+
+  assert.equal(await storage.findDuplicate(sha256Hex(SOURCE), SOURCE.length), null);
+  assert.equal(downloads, 0); // never downloaded
+});
+
+test('findDuplicate survives a failed legacy download', async () => {
+  const plate = {
+    id: 'OLD-001',
+    name: 'Old plate',
+    file: 'https://raw.githubusercontent.com/ApaceProject/buildplates/dev/files/OLD-001.buildplate',
+    sizeBytes: SOURCE.length,
+  };
+  const fetchImpl = async () => ({ ok: false, status: 404 });
+  const storage = createStorage(
+    makeConfig('dev'),
+    { github: fakeGitHub({ index: { schemaVersion: 1, plates: [plate] } }), fetchImpl }
+  );
+
+  assert.equal(await storage.findDuplicate(sha256Hex(SOURCE), SOURCE.length), null);
+});
+
+test('publish without sourceSha256 refuses to run (the fingerprint is required)', async () => {
+  const storage = makeStorage(fakeGitHub());
+  await assert.rejects(
+    () => storage.publish({ id: 'AAA-111', plateBuffer: PLATE, previewBuffer: null, meta: META, author: AUTHOR }),
+    /sourceSha256/
+  );
+});
+
+test('publish records both content fingerprints in the entry it commits', async () => {
+  const github = fakeGitHub();
+  await makeStorage(github).publish({
+    id: 'AAA-111',
+    plateBuffer: PLATE,
+    previewBuffer: null,
+    meta: META,
+    author: AUTHOR,
+    sourceSha256: sha256Hex(SOURCE),
+  });
+
+  const entry = storedIndex(github).plates[0];
+  assert.equal(entry.sha256, sha256Hex(PLATE)); // injected bytes = catalog file bytes
+  assert.equal(entry.sourceSha256, sha256Hex(SOURCE)); // submitted bytes
+  // And the committed file itself still hashes to the entry's sha256.
+  assert.equal(sha256Hex(github.store.get('files/AAA-111.buildplate')), entry.sha256);
 });
 
 // --------------------------------------------------------------- construction

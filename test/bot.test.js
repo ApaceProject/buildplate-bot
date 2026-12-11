@@ -8,7 +8,9 @@ import assert from 'node:assert/strict';
 import {
   REPLY_TOO_BIG,
   REPLY_BUTTON_NO_ROLE,
+  REPLY_DUPLICATE_PENDING,
   buildApprovalDm,
+  buildDuplicateReply,
   formatBytes,
   hasCuratorRole,
   memberRoleIds,
@@ -43,6 +45,32 @@ test('buildApprovalDm adds the missing trailing slash of the site base', () => {
     buildApprovalDm('X', 'AAA-111', 'https://example.org/dev'),
     'Your buildplate "X" was approved! https://example.org/dev/community.html#AAA-111'
   );
+});
+
+test('buildDuplicateReply links the existing catalog entry (dev branch)', () => {
+  assert.equal(
+    buildDuplicateReply('Desert Dirt House', 'DLY-0BN', siteBaseForBranch('dev')),
+    'That buildplate already exists in the catalog — "Desert Dirt House": https://apaceproject.github.io/dev/community.html#DLY-0BN'
+  );
+});
+
+test('buildDuplicateReply links the site root for the main branch', () => {
+  assert.equal(
+    buildDuplicateReply('X', 'AAA-111', siteBaseForBranch('main')),
+    'That buildplate already exists in the catalog — "X": https://apaceproject.github.io/community.html#AAA-111'
+  );
+});
+
+test('buildDuplicateReply adds the missing trailing slash of the site base', () => {
+  assert.equal(
+    buildDuplicateReply('X', 'AAA-111', 'https://example.org/dev'),
+    'That buildplate already exists in the catalog — "X": https://example.org/dev/community.html#AAA-111'
+  );
+});
+
+test('the pending-twin reply says no new review was posted', () => {
+  assert.match(REPLY_DUPLICATE_PENDING, /already awaiting review/i);
+  assert.match(REPLY_DUPLICATE_PENDING, /no new review/i);
 });
 
 test('formatBytes renders human-readable sizes', () => {

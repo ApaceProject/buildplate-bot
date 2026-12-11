@@ -5,7 +5,12 @@
 //      intake channel — submissions need NO role.
 //        - Attachment > 1 MiB (fixed)  -> reply exactly: "File too big (max 1 MB)."
 //        - Invalid zip / bad metadata  -> say what is wrong.
-//   2. Valid -> reply "Awaiting approval…" (with the plate name) and post a
+//   2. Valid, but its CONTENT byte-identical to something already in the
+//      catalog (or to a submission already awaiting review) -> reply that
+//      it already exists, with a link to the existing entry, and review
+//      NOTHING — identity is the content, the .buildplate file NAME never
+//      counts.
+//   3. Valid and new -> reply "Awaiting approval…" (with the plate name) and post a
 //      review message in the private approval channel: an embed with name,
 //      type, description, tags, author mention + Discord ID, file size and
 //      the preview.png INSIDE the embed — the png rides along as the
@@ -14,9 +19,9 @@
 //      embed, never as a separate picture above it — plus Approve / Reject
 //      buttons (curator role only — the single role gate in the whole
 //      flow).
-//   3. Reject -> a modal with one optional "Rejection reason" text input.
+//   4. Reject -> a modal with one optional "Rejection reason" text input.
 //      Edit the embed to Rejected; DM the author the reason when given.
-//   4. Approve -> instant feedback first (an ephemeral "Publishing to the
+//   5. Approve -> instant feedback first (an ephemeral "Publishing to the
 //      catalog…" for the curator, buttons gray out, embed footer flips to
 //      "Publishing…"), then unique community ID -> inject `author` into
 //      the plate metadata (other zip entries byte-identical) -> commit the
@@ -55,6 +60,7 @@ import {
 } from 'discord.js';
 
 import { loadConfig } from './config.js';
+import { sha256Hex } from './hash.js';
 import { generateUniqueId } from './id.js';
 import { validatePlate, injectAuthor } from './plate.js';
 import { createStorage } from './storage.js';
@@ -63,6 +69,26 @@ import { createStorage } from './storage.js';
 export const REPLY_TOO_BIG = 'File too big (max 1 MB).';
 /** Ephemeral refusal for non-curators clicking the review buttons. */
 export const REPLY_BUTTON_NO_ROLE = 'Only curators can review buildplates.';
+
+/**
+ * The duplicate reply: the submitted plate's CONTENT is byte-identical to a
+ * catalog entry, so the bot links the existing plate instead of reviewing
+ * the same thing again (the .buildplate file NAME never counts — only the
+ * bytes). <base> is the deployed website folder of the branch, exactly
+ * like the approval DM.
+ */
+export function buildDuplicateReply(name, id, siteBase) {
+  const base = siteBase.endsWith('/') ? siteBase : `${siteBase}/`;
+  return `That buildplate already exists in the catalog — "${name}": ${base}community.html#${id}`;
+}
+
+/**
+ * Reply for a submission byte-identical to one ALREADY awaiting review in
+ * this session: no second review is posted for identical content.
+ */
+export const REPLY_DUPLICATE_PENDING =
+  'An identical buildplate is already awaiting review — no new review was posted.';
+
 /**
  * Ephemeral note shown the instant Approve is clicked, before the GitHub
  * round trip runs (it takes seconds — a silent wait looks like a dead
@@ -261,6 +287,31 @@ export async function startBot(config = loadConfig()) {
         return;
       }
 
+      // Duplicate prevention (shared spec: identity is the CONTENT, never
+      // the file name): one fingerprint of the submitted bytes, checked
+      // against the submissions awaiting review and the published catalog.
+      // A byte-identical plate never reaches review twice.
+      const contentSha = sha256Hex(buffer);
+      for (const awaiting of pending.values()) {
+        if (awaiting.contentSha === contentSha) {
+          await message.reply(REPLY_DUPLICATE_PENDING);
+          return;
+        }
+      }
+      // A failing catalog read must never eat a valid submission: the
+      // duplicate check degrades to a warning and the plate still goes to
+      // review (approving talks to the same GitHub anyway).
+      let duplicate = null;
+      try {
+        duplicate = await storage.findDuplicate(contentSha, buffer.length);
+      } catch (error) {
+        console.warn(`[bot] Duplicate check failed, continuing without it (${error.message}).`);
+      }
+      if (duplicate !== null) {
+        await message.reply(buildDuplicateReply(duplicate.name, duplicate.id, config.siteBase));
+        return;
+      }
+
       await message.reply(`Awaiting approval… "${validation.name}"`);
 
       const authorName = member?.displayName ?? message.author.username;
@@ -305,6 +356,7 @@ export async function startBot(config = loadConfig()) {
       pending.set(review.id, {
         plateBuffer: buffer,
         preview: validation.preview,
+        contentSha,
         meta,
         authorId: message.author.id,
         author,
@@ -398,6 +450,9 @@ export async function startBot(config = loadConfig()) {
           previewBuffer: submission.preview,
           meta: submission.meta,
           author: submission.author,
+          // Recorded so the exact same upload is recognized as a duplicate
+          // later (storage hashes the injected bytes itself).
+          sourceSha256: submission.contentSha,
         });
 
         pending.delete(interaction.message.id);
