@@ -16,7 +16,7 @@
 
 import crypto from 'node:crypto';
 
-const AUTH_URL = 'https://api.backblazeb2.com/b2/v2/b2_authorize_account';
+const AUTH_URL = 'https://api.backblazeb2.com/b2api/v2/b2_authorize_account';
 const MAX_LIST_PAGES = 10;
 const LIST_PAGE_SIZE = 100;
 
