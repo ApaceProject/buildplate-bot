@@ -1,0 +1,350 @@
+// Discord bot — the community buildplate approval flow (shared spec, section 6).
+//
+// Flow:
+//   1. A member posts a message with a `.buildplate` attachment in the public
+//      intake channel.
+//        - No curator role            -> polite refusal (no file processing).
+//        - Attachment > MAX_FILE_BYTES -> reply exactly: "File too big (max 1 MB)."
+//        - Invalid zip / bad metadata  -> say what is wrong.
+//   2. Valid -> reply "Awaiting approval…" (with the plate name) and post a
+//      review embed in the private approval channel: thumbnail (preview.png
+//      attached), name, type, description, tags, author mention + Discord ID,
+//      file size, plus Approve / Reject buttons (role-gated).
+//   3. Reject -> a modal with one optional "Rejection reason" text input.
+//      Edit the embed to Rejected; DM the author the reason when given.
+//   4. Approve -> unique community ID -> inject `author` into the plate
+//      metadata (other zip entries byte-identical) -> publish file+thumbnail
+//      (storage adapter) -> update community/index.json -> edit the embed to
+//      Approved -> DM the author the approval link.
+//
+// Invariant: the bot NEVER renames channels, edits permissions or topics, or
+// deletes user messages — it only sends its own messages and interactions.
+// No API for channel/permission management is used anywhere below.
+
+import { pathToFileURL } from 'node:url';
+import {
+  ActionRowBuilder,
+  ButtonBuilder,
+  ButtonStyle,
+  Client,
+  EmbedBuilder,
+  Events,
+  GatewayIntentBits,
+  AttachmentBuilder,
+  ModalBuilder,
+  TextInputBuilder,
+  TextInputStyle,
+} from 'discord.js';
+
+import { loadConfig } from './config.js';
+import { generateUniqueId } from './id.js';
+import { validatePlate, injectAuthor } from './plate.js';
+import { createStorage } from './storage.js';
+
+/** Exact reply for oversized submissions (fixed by the spec). */
+export const REPLY_TOO_BIG = 'File too big (max 1 MB).';
+/** Polite refusal for members without the curator role. */
+export const REPLY_NO_ROLE = 'Sorry — only curators can submit buildplates here.';
+/** Ephemeral refusal for non-curators clicking the review buttons. */
+export const REPLY_BUTTON_NO_ROLE = 'Only curators can review buildplates.';
+
+/**
+ * The approval DM, exactly as specified:
+ * `Your buildplate "<name>" was approved! <SITE_BASE>community.html#<ID>`
+ */
+export function buildApprovalDm(name, id, siteBase) {
+  const base = siteBase.endsWith('/') ? siteBase : `${siteBase}/`;
+  return `Your buildplate "${name}" was approved! ${base}community.html#${id}`;
+}
+
+/** Human-readable byte size for the review embed, e.g. `812.4 KB`. */
+export function formatBytes(bytes) {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+/**
+ * Whether the member has the curator role. Works for cached GuildMembers
+ * (roles is a Collection) and raw API members (roles is an id array).
+ *
+ * @param {{roles: Collection<string, unknown> | string[]}} member
+ * @param {string} roleId
+ */
+export function hasCuratorRole(member, roleId) {
+  if (!member || !member.roles) return false;
+  if (typeof member.roles.has === 'function') return member.roles.has(roleId);
+  if (Array.isArray(member.roles)) return member.roles.includes(roleId);
+  return false;
+}
+
+/** Reads the first `.buildplate` attachment of a message, or null. */
+function findBuildplateAttachment(message) {
+  for (const attachment of message.attachments.values()) {
+    if (attachment.name?.toLowerCase().endsWith('.buildplate')) return attachment;
+  }
+  return null;
+}
+
+const COLORS = {
+  pending: 0xf1c40f, // yellow
+  approved: 0x57f287, // green
+  rejected: 0xed4245, // red
+  failed: 0x992d22, // dark red
+};
+
+/**
+ * Starts the bot. Split from the module side effects so tests can import the
+ * pure helpers above without a token or a client.
+ *
+ * @param {object} [config] pre-loaded config (defaults to loadConfig(), which
+ *        requires DISCORD_TOKEN — tests and check:b2 never call this)
+ */
+export async function startBot(config = loadConfig()) {
+  const storage = createStorage(config);
+  // Pending submissions, keyed by the review message id in the private
+  // channel: plate bytes + everything needed to publish and DM later.
+  const pending = new Map();
+
+  const client = new Client({
+    intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages],
+  });
+
+  function reviewEmbed({ name, meta, authorId, authorName, sizeBytes, hasPreview }) {
+    const embed = new EmbedBuilder()
+      .setColor(COLORS.pending)
+      .setTitle(name)
+      .addFields(
+        { name: 'Type', value: meta.type, inline: true },
+        { name: 'File size', value: formatBytes(sizeBytes), inline: true },
+        { name: 'Description', value: meta.description.slice(0, 1024) },
+        { name: 'Tags', value: meta.tags.join(', ').slice(0, 1024) }
+      )
+      .setFooter({ text: `Submitted by ${authorName} — pending review` });
+    if (hasPreview) embed.setThumbnail('attachment://preview.png');
+    // Author mention + Discord ID.
+    embed.addFields({ name: 'Author', value: `<@${authorId}>\n${authorId}` });
+    return embed;
+  }
+
+  function reviewButtons(disabled = false) {
+    return new ActionRowBuilder().addComponents(
+      new ButtonBuilder().setCustomId('approve').setLabel('Approve').setStyle(ButtonStyle.Success).setDisabled(disabled),
+      new ButtonBuilder().setCustomId('reject').setLabel('Reject').setStyle(ButtonStyle.Danger).setDisabled(disabled)
+    );
+  }
+
+  /** Edits the review message to a decision state (embed color + footer). */
+  async function editReview(message, color, footer, extra = {}) {
+    const embed = EmbedBuilder.from(message.embeds[0]).setColor(color).setFooter({ text: footer });
+    await message.edit({ embeds: [embed], components: [reviewButtons(true)], ...extra });
+  }
+
+  /** Sends a DM to the submitter; logs a warning when DMs are closed. */
+  async function dmAuthor(userId, content) {
+    try {
+      const user = await client.users.fetch(userId);
+      await user.send(content);
+    } catch (error) {
+      console.warn(`[bot] Could not DM ${userId} (${error.message}).`);
+    }
+  }
+
+  client.once(Events.ClientReady, (ready) => {
+    console.log(`[bot] Logged in as ${ready.user.tag} (storage: ${storage.mode}).`);
+  });
+
+  client.on(Events.MessageCreate, async (message) => {
+    try {
+      if (message.author.bot) return;
+      if (message.channelId !== config.publicChannelId) return;
+
+      const attachment = findBuildplateAttachment(message);
+      if (attachment === null) return; // Only .buildplate attachments trigger intake.
+
+      // Curator gate — no file processing at all without the role.
+      let member = message.member;
+      if (member === null || member.partial) {
+        member = await message.guild?.members.fetch(message.author.id).catch(() => null);
+      }
+      if (!hasCuratorRole(member, config.allowedRoleId)) {
+        await message.reply(REPLY_NO_ROLE);
+        return;
+      }
+
+      if (attachment.size > config.maxFileBytes) {
+        await message.reply(REPLY_TOO_BIG);
+        return;
+      }
+
+      const response = await fetch(attachment.url);
+      if (!response.ok) {
+        await message.reply(`Could not download the attachment (HTTP ${response.status}). Please try again.`);
+        return;
+      }
+      const buffer = Buffer.from(await response.arrayBuffer());
+
+      const validation = await validatePlate(buffer, {
+        fileName: attachment.name,
+        maxBytes: config.maxFileBytes,
+      });
+      if (!validation.ok) {
+        await message.reply(validation.message);
+        return;
+      }
+
+      await message.reply(`Awaiting approval… "${validation.name}"`);
+
+      const authorName = member?.displayName ?? message.author.username;
+      const author = {
+        name: authorName,
+        discordId: message.author.id,
+        avatarUrl: message.author.displayAvatarURL({ extension: 'png', size: 128 }),
+      };
+      const meta = {
+        name: validation.name,
+        type: validation.metadata.type,
+        description: validation.metadata.description,
+        tags: validation.metadata.tags,
+        price: validation.metadata.price,
+      };
+
+      const privateChannel = await client.channels.fetch(config.privateChannelId);
+      if (privateChannel === null || !privateChannel.isTextBased()) {
+        console.error('[bot] PRIVATE_CHANNEL_ID is not a text channel — cannot post the review.');
+        return;
+      }
+
+      const files =
+        validation.preview === null ? [] : [new AttachmentBuilder(validation.preview).setName('preview.png')];
+      const review = await privateChannel.send({
+        embeds: [
+          reviewEmbed({
+            name: validation.name,
+            meta,
+            authorId: message.author.id,
+            authorName,
+            sizeBytes: validation.sizeBytes,
+            hasPreview: validation.preview !== null,
+          }),
+        ],
+        components: [reviewButtons()],
+        files,
+      });
+
+      pending.set(review.id, {
+        plateBuffer: buffer,
+        preview: validation.preview,
+        meta,
+        authorId: message.author.id,
+        author,
+      });
+    } catch (error) {
+      console.error('[bot] Failed to process a submission:', error);
+    }
+  });
+
+  client.on(Events.InteractionCreate, async (interaction) => {
+    try {
+      if (interaction.inGuild() !== true) return;
+
+      // --- Reject modal submit -------------------------------------------
+      if (interaction.isModalSubmit() && interaction.customId.startsWith('reject:')) {
+        const reviewMessageId = interaction.customId.slice('reject:'.length);
+        const submission = pending.get(reviewMessageId);
+        if (submission === undefined) {
+          await interaction.reply({ content: 'This submission was already handled.', ephemeral: true });
+          return;
+        }
+        pending.delete(reviewMessageId);
+
+        const reason = interaction.fields.getTextInputValue('reason').trim();
+        await editReview(interaction.message, COLORS.rejected, reason === '' ? 'Rejected' : `Rejected — ${reason}`);
+        await interaction.reply({ content: 'Rejected.', ephemeral: true });
+        if (reason !== '') {
+          await dmAuthor(
+            submission.authorId,
+            `Your buildplate "${submission.meta.name}" was rejected.\nReason: ${reason}`
+          );
+        }
+        return;
+      }
+
+      // --- Approve / Reject buttons --------------------------------------
+      if (!interaction.isButton() || (interaction.customId !== 'approve' && interaction.customId !== 'reject')) {
+        return;
+      }
+
+      // Buttons are role-gated like the intake itself.
+      if (!hasCuratorRole(interaction.member, config.allowedRoleId)) {
+        await interaction.reply({ content: REPLY_BUTTON_NO_ROLE, ephemeral: true });
+        return;
+      }
+
+      const submission = pending.get(interaction.message.id);
+      if (submission === undefined) {
+        await interaction.reply({ content: 'This submission was already handled.', ephemeral: true });
+        return;
+      }
+
+      if (interaction.customId === 'reject') {
+        const modal = new ModalBuilder()
+          .setCustomId(`reject:${interaction.message.id}`)
+          .setTitle('Reject buildplate');
+        modal.addComponents(
+          new ActionRowBuilder().addComponents(
+            new TextInputBuilder()
+              .setCustomId('reason')
+              .setLabel('Rejection reason')
+              .setStyle(TextInputStyle.Paragraph)
+              .setRequired(false)
+          )
+        );
+        await interaction.showModal(modal);
+        return;
+      }
+
+      // --- Approve: the publish pipeline ----------------------------------
+      await interaction.deferUpdate();
+      try {
+        const id = generateUniqueId(await storage.listUsedIds());
+        const plateBuffer = await injectAuthor(submission.plateBuffer, submission.author);
+
+        await storage.publish({
+          id,
+          plateBuffer,
+          previewBuffer: submission.preview,
+          meta: submission.meta,
+          author: submission.author,
+        });
+
+        pending.delete(interaction.message.id);
+        await editReview(interaction.message, COLORS.approved, `Approved — ${id}`);
+        await dmAuthor(submission.authorId, buildApprovalDm(submission.meta.name, id, config.siteBase));
+      } catch (error) {
+        console.error('[bot] The publish pipeline failed:', error);
+        pending.delete(interaction.message.id);
+        await editReview(
+          interaction.message,
+          COLORS.failed,
+          `Publish failed — ${error instanceof Error ? error.message : String(error)}`
+        );
+      }
+    } catch (error) {
+      console.error('[bot] Failed to handle an interaction:', error);
+    }
+  });
+
+  await client.login(config.discordToken);
+  return client;
+}
+
+const isMain =
+  process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;
+
+if (isMain) {
+  startBot().catch((error) => {
+    console.error(`[bot] ${error.message}`);
+    process.exit(1);
+  });
+}
