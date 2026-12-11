@@ -6,18 +6,29 @@
 //        - Attachment > 1 MiB (fixed)  -> reply exactly: "File too big (max 1 MB)."
 //        - Invalid zip / bad metadata  -> say what is wrong.
 //   2. Valid -> reply "Awaiting approval…" (with the plate name) and post a
-//      review embed in the private approval channel: thumbnail (preview.png
-//      attached), name, type, description, tags, author mention + Discord ID,
-//      file size, plus Approve / Reject buttons (curator role only — the
-//      single role gate in the whole flow).
+//      review message in the private approval channel: an embed with name,
+//      type, description, tags, author mention + Discord ID, file size and
+//      the preview.png INSIDE the embed — the png rides along as the
+//      message upload and the embed references it as
+//      attachment://preview.png, so it renders exactly once, inside the
+//      embed, never as a separate picture above it — plus Approve / Reject
+//      buttons (curator role only — the single role gate in the whole
+//      flow).
 //   3. Reject -> a modal with one optional "Rejection reason" text input.
 //      Edit the embed to Rejected; DM the author the reason when given.
-//   4. Approve -> unique community ID -> inject `author` into the plate
-//      metadata (other zip entries byte-identical) -> commit the file and
-//      the thumbnail to the GitHub catalog repository (files/<ID>.buildplate
-//      and files/<ID>.png on BRANCH) -> prepend the entry to index.json on
-//      the same branch -> edit the embed to Approved -> DM the author the
-//      approval link.
+//   4. Approve -> instant feedback first (an ephemeral "Publishing to the
+//      catalog…" for the curator, buttons gray out, embed footer flips to
+//      "Publishing…"), then unique community ID -> inject `author` into
+//      the plate metadata (other zip entries byte-identical) -> commit the
+//      file and the thumbnail to the GitHub catalog repository
+//      (files/<ID>.buildplate and files/<ID>.png on BRANCH) -> prepend the
+//      entry to index.json on the same branch -> edit the embed to Approved
+//      (every review-message edit swaps the embed image to the CDN URL of
+//      the uploaded file and drops the body upload, so the picture stays
+//      inside the embed and never shows twice) -> DM the author the
+//      approval link. On failure the embed goes dark
+//      red with the error and the buttons come back live for a retry (the
+//      submission stays pending).
 //
 // Storage: the public GitHub catalog repository (GITHUB_REPO, branch BRANCH)
 // via the REST Contents API — the repository is used exactly like a bucket
@@ -52,6 +63,14 @@ import { createStorage } from './storage.js';
 export const REPLY_TOO_BIG = 'File too big (max 1 MB).';
 /** Ephemeral refusal for non-curators clicking the review buttons. */
 export const REPLY_BUTTON_NO_ROLE = 'Only curators can review buildplates.';
+/**
+ * Ephemeral note shown the instant Approve is clicked, before the GitHub
+ * round trip runs (it takes seconds — a silent wait looks like a dead
+ * button).
+ */
+export const REPLY_PUBLISHING = 'Publishing to the catalog…';
+/** Footer the review embed carries while the publish pipeline runs. */
+export const FOOTER_PUBLISHING = 'Publishing…';
 
 /**
  * The approval DM, exactly as specified:
@@ -146,7 +165,11 @@ export async function startBot(config = loadConfig()) {
     intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent],
   });
 
-  function reviewEmbed({ name, meta, authorId, authorName, sizeBytes, hasPreview }) {
+  function reviewEmbed({ name, meta, authorId, authorName, sizeBytes, preview }) {
+    // The preview rides along as the message upload and the embed
+    // references it as attachment://preview.png — Discord binds the upload
+    // to the embed media, so the picture renders exactly once, INSIDE the
+    // embed, never as a separate attachment above it.
     const embed = new EmbedBuilder()
       .setColor(COLORS.pending)
       .setTitle(name)
@@ -157,7 +180,7 @@ export async function startBot(config = loadConfig()) {
         { name: 'Tags', value: meta.tags.join(', ').slice(0, 1024) }
       )
       .setFooter({ text: `Submitted by ${authorName} — pending review` });
-    if (hasPreview) embed.setThumbnail('attachment://preview.png');
+    if (preview !== null) embed.setImage('attachment://preview.png');
     // Author mention + Discord ID.
     embed.addFields({ name: 'Author', value: `<@${authorId}>\n${authorId}` });
     return embed;
@@ -170,10 +193,21 @@ export async function startBot(config = loadConfig()) {
     );
   }
 
-  /** Edits the review message to a decision state (embed color + footer). */
+  /**
+   * Edits the review message to a decision state (embed color + footer).
+   *
+   * The attachment://preview.png reference only binds while an upload
+   * rides along with the request — a bare embed edit would leave it
+   * dangling. So every edit swaps the embed image to the CDN URL of the
+   * file already uploaded with the review message and drops the body
+   * upload (attachments: []) — the picture stays inside the embed and can
+   * never show up a second time above it.
+   */
   async function editReview(message, color, footer, extra = {}) {
     const embed = EmbedBuilder.from(message.embeds[0]).setColor(color).setFooter({ text: footer });
-    await message.edit({ embeds: [embed], components: [reviewButtons(true)], ...extra });
+    const uploaded = [...(message.attachments?.values() ?? [])].find((file) => file.name === 'preview.png');
+    if (uploaded !== undefined) embed.setImage(uploaded.url);
+    await message.edit({ embeds: [embed], components: [reviewButtons(true)], attachments: [], ...extra });
   }
 
   /** Sends a DM to the submitter; logs a warning when DMs are closed. */
@@ -249,6 +283,8 @@ export async function startBot(config = loadConfig()) {
         return;
       }
 
+      // The preview upload the embed references (attachment://preview.png
+      // in reviewEmbed) — one upload, one picture, inside the embed.
       const files =
         validation.preview === null ? [] : [new AttachmentBuilder(validation.preview).setName('preview.png')];
       const review = await privateChannel.send({
@@ -259,7 +295,7 @@ export async function startBot(config = loadConfig()) {
             authorId: message.author.id,
             authorName,
             sizeBytes: validation.sizeBytes,
-            hasPreview: validation.preview !== null,
+            preview: validation.preview,
           }),
         ],
         components: [reviewButtons()],
@@ -345,7 +381,13 @@ export async function startBot(config = loadConfig()) {
       }
 
       // --- Approve: the publish pipeline ----------------------------------
-      await interaction.deferUpdate();
+      // Instant visible feedback BEFORE the GitHub round trip: the curator
+      // gets an ephemeral note, the buttons gray out, and the embed footer
+      // flips to "Publishing…". Publishing (id minting plus up to three
+      // commits through the Contents API) takes several seconds — without
+      // this the button looks dead and people click it again.
+      await interaction.reply({ content: REPLY_PUBLISHING, ephemeral: true });
+      await editReview(interaction.message, COLORS.pending, FOOTER_PUBLISHING);
       try {
         const id = generateUniqueId(await storage.listUsedIds());
         const plateBuffer = await injectAuthor(submission.plateBuffer, submission.author);
@@ -360,15 +402,21 @@ export async function startBot(config = loadConfig()) {
 
         pending.delete(interaction.message.id);
         await editReview(interaction.message, COLORS.approved, `Approved — ${id}`);
+        await interaction.editReply({ content: `Approved — ${id}` });
         await dmAuthor(submission.authorId, buildApprovalDm(submission.meta.name, id, config.siteBase));
       } catch (error) {
         console.error('[bot] The publish pipeline failed:', error);
-        pending.delete(interaction.message.id);
+        // The submission stays pending and the buttons go back live, so the
+        // curator can retry Approve once the cause is fixed (a failed run
+        // may have left stray files behind — listUsedIds scans those too,
+        // so the retry mints a fresh id and never reuses one).
         await editReview(
           interaction.message,
           COLORS.failed,
-          `Publish failed — ${error instanceof Error ? error.message : String(error)}`
+          `Publish failed — ${error instanceof Error ? error.message : String(error)}`,
+          { components: [reviewButtons()] }
         );
+        await interaction.editReply({ content: 'Publish failed — the buttons were re-enabled for a retry.' });
       }
     } catch (error) {
       console.error('[bot] Failed to handle an interaction:', error);
