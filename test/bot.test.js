@@ -7,7 +7,6 @@ import assert from 'node:assert/strict';
 
 import {
   REPLY_TOO_BIG,
-  REPLY_NO_ROLE,
   REPLY_BUTTON_NO_ROLE,
   buildApprovalDm,
   formatBytes,
@@ -19,9 +18,7 @@ test('the size-limit reply is exactly the spec text', () => {
   assert.equal(REPLY_TOO_BIG, 'File too big (max 1 MB).');
 });
 
-test('refusals are polite and role-related', () => {
-  assert.match(REPLY_NO_ROLE, /only curators/);
-  assert.match(REPLY_NO_ROLE, /Sorry/);
+test('the review-button refusal is the only role gate left (submissions are open)', () => {
   assert.match(REPLY_BUTTON_NO_ROLE, /only curators/i);
 });
 

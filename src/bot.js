@@ -1,15 +1,15 @@
 // Discord bot — the community buildplate approval flow (shared spec, section 6).
 //
 // Flow:
-//   1. A member posts a message with a `.buildplate` attachment in the public
-//      intake channel.
-//        - No curator role            -> polite refusal (no file processing).
+//   1. ANYONE posts a message with a `.buildplate` attachment in the public
+//      intake channel — submissions need NO role.
 //        - Attachment > 1 MiB (fixed)  -> reply exactly: "File too big (max 1 MB)."
 //        - Invalid zip / bad metadata  -> say what is wrong.
 //   2. Valid -> reply "Awaiting approval…" (with the plate name) and post a
 //      review embed in the private approval channel: thumbnail (preview.png
 //      attached), name, type, description, tags, author mention + Discord ID,
-//      file size, plus Approve / Reject buttons (role-gated).
+//      file size, plus Approve / Reject buttons (curator role only — the
+//      single role gate in the whole flow).
 //   3. Reject -> a modal with one optional "Rejection reason" text input.
 //      Edit the embed to Rejected; DM the author the reason when given.
 //   4. Approve -> unique community ID -> inject `author` into the plate
@@ -50,8 +50,6 @@ import { createStorage } from './storage.js';
 
 /** Exact reply for oversized submissions (fixed by the spec; limit: 1 MiB). */
 export const REPLY_TOO_BIG = 'File too big (max 1 MB).';
-/** Polite refusal for members without the curator role. */
-export const REPLY_NO_ROLE = 'Sorry — only curators can submit buildplates here.';
 /** Ephemeral refusal for non-curators clicking the review buttons. */
 export const REPLY_BUTTON_NO_ROLE = 'Only curators can review buildplates.';
 
@@ -116,7 +114,12 @@ export async function startBot(config = loadConfig()) {
   const pending = new Map();
 
   const client = new Client({
-    intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages],
+    // MessageContent is REQUIRED to receive attachment metadata on
+    // MessageCreate — without it Discord strips attachments from every
+    // event and the intake silently does nothing. Enable "MESSAGE
+    // CONTENT INTENT" in the Discord Developer Portal (Bot → Privileged
+    // Gateway Intents) or the bot still sees no attachments.
+    intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent],
   });
 
   function reviewEmbed({ name, meta, authorId, authorName, sizeBytes, hasPreview }) {
@@ -161,6 +164,7 @@ export async function startBot(config = loadConfig()) {
 
   client.once(Events.ClientReady, (ready) => {
     console.log(`[bot] Logged in as ${ready.user.tag} (catalog repo ${storage.repo}, branch ${storage.branch}).`);
+    console.log(`[bot] Watching intake channel ${config.publicChannelId}; review channel ${config.privateChannelId} (curator role ${config.allowedRoleId}).`);
   });
 
   client.on(Events.MessageCreate, async (message) => {
@@ -171,14 +175,11 @@ export async function startBot(config = loadConfig()) {
       const attachment = findBuildplateAttachment(message);
       if (attachment === null) return; // Only .buildplate attachments trigger intake.
 
-      // Curator gate — no file processing at all without the role.
+      // Submissions are open to EVERYONE — no role gate. Only the review
+      // buttons (approve/reject) are gated to the curator role.
       let member = message.member;
       if (member === null || member.partial) {
         member = await message.guild?.members.fetch(message.author.id).catch(() => null);
-      }
-      if (!hasCuratorRole(member, config.allowedRoleId)) {
-        await message.reply(REPLY_NO_ROLE);
-        return;
       }
 
       if (attachment.size > config.maxFileBytes) {
@@ -284,7 +285,8 @@ export async function startBot(config = loadConfig()) {
         return;
       }
 
-      // Buttons are role-gated like the intake itself.
+      // Buttons are gated to the curator role (the only role gate left —
+      // submissions themselves are open to everyone).
       if (!hasCuratorRole(interaction.member, config.allowedRoleId)) {
         await interaction.reply({ content: REPLY_BUTTON_NO_ROLE, ephemeral: true });
         return;

@@ -21,10 +21,8 @@ community page uses as the thumbnail. See the shared spec for the full format.
 
 ## The approval flow
 
-1. **Submit** — a member posts a message with a `.buildplate` attachment in
-   the public intake channel (`PUBLIC_CHANNEL_ID`).
-   - Members without the curator role get a polite refusal (no file
-     processing).
+1. **Submit** — ANYONE posts a message with a `.buildplate` attachment in
+   the public intake channel (`PUBLIC_CHANNEL_ID`) — no role needed.
    - Files over 1 MB get the exact reply: `File too big (max 1 MB).`
    - Invalid zips, a missing metadata entry, or missing
      description/tags/type are reported as a reply.
@@ -32,8 +30,8 @@ community page uses as the thumbnail. See the shared spec for the full format.
    channel and posts an embed to the private approval channel
    (`PRIVATE_CHANNEL_ID`): thumbnail (the embedded `preview.png`), name, type,
    description, tags, author mention + Discord ID, file size, and
-   **Approve** / **Reject** buttons. The buttons are also gated to the
-   curator role.
+   **Approve** / **Reject** buttons. The buttons are gated to the curator
+   role — the only role gate in the whole flow.
 3. **Reject** — opens a modal with one optional text input, "Rejection
    reason". The embed is edited to Rejected and, when a reason was given, the
    author gets a DM with that reason.
@@ -62,8 +60,11 @@ community page uses as the thumbnail. See the shared spec for the full format.
 2. Copy the bot token into `DISCORD_TOKEN` in `.env`.
 3. Invite the bot with the `bot` scope and these permissions:
    *View Channels*, *Send Messages*, *Embed Links*, *Attach Files*,
-   *Read Message History*. No privileged intents are needed — the bot reads
-   only attachments, not message content.
+   *Read Message History*.
+4. **Enable "MESSAGE CONTENT INTENT"** in the portal (Bot page → Privileged
+   Gateway Intents). Without it Discord strips attachments from every
+   message event and the intake silently does nothing. The bot only reads
+   attachment metadata, never message text.
 
 ### Channels and role
 
@@ -75,7 +76,8 @@ Two channels and one role:
   where the bot posts review embeds with the Approve/Reject buttons; curators
   only;
 - the **curator role** (its ID goes into `ALLOWED_ROLE_ID`) — members holding
-  it may submit AND approve/reject. This is the single gate for both rights.
+  it may approve/reject submissions. Submitting is open to everyone; this
+  role gates ONLY the review buttons.
 
 Enable *Developer Mode* in Discord, then right-click a channel or role to copy
 its ID.
@@ -94,7 +96,7 @@ The bot reads EXACTLY these seven variables and nothing else. Copy
 | Variable | Meaning |
 | --- | --- |
 | `DISCORD_TOKEN` | Bot token. Required to start; not needed for `npm test` or `npm run check:gh`. |
-| `ALLOWED_ROLE_ID` | Curator role: submission right AND approve/reject right. |
+| `ALLOWED_ROLE_ID` | Curator role: gates ONLY the review buttons (approve/reject). Submitting needs no role. |
 | `PUBLIC_CHANNEL_ID` | Public intake channel. |
 | `PRIVATE_CHANNEL_ID` | Private approval channel. |
 | `GITHUB_TOKEN` | Token with Contents write access to the catalog repository. |
