@@ -72,17 +72,41 @@ export function formatBytes(bytes) {
 }
 
 /**
- * Whether the member has the curator role. Works for cached GuildMembers
- * (roles is a Collection) and raw API members (roles is an id array).
+ * Whether the member has the curator role. Handles every member shape
+ * discord.js hands the bot:
  *
- * @param {{roles: Collection<string, unknown> | string[]}} member
+ *  - a real GuildMember (button interactions): roles is a
+ *    GuildMemberRoleManager — it has NO has(); the id Collection is
+ *    roles.cache;
+ *  - a Collection-like (roles.has);
+ *  - a raw API member (roles is an id array).
+ *
+ * @param {{roles: {has?: Function, cache?: {has: Function}} | string[]}} member
  * @param {string} roleId
  */
 export function hasCuratorRole(member, roleId) {
   if (!member || !member.roles) return false;
-  if (typeof member.roles.has === 'function') return member.roles.has(roleId);
-  if (Array.isArray(member.roles)) return member.roles.includes(roleId);
+  const roles = member.roles;
+  if (typeof roles.has === 'function') return roles.has(roleId); // Collection-like
+  if (roles.cache && typeof roles.cache.has === 'function') return roles.cache.has(roleId); // GuildMemberRoleManager
+  if (Array.isArray(roles)) return roles.includes(roleId); // raw API payload
   return false;
+}
+
+/**
+ * Comma-separated role ids of a member, for the diagnostic log line when a
+ * curator check fails ("why was I refused" in the container logs).
+ *
+ * @param {{roles: {cache?: {keys: Function}} | string[]}} member
+ * @returns {string}
+ */
+export function memberRoleIds(member) {
+  if (!member || !member.roles) return '';
+  if (member.roles.cache && typeof member.roles.cache.keys === 'function') {
+    return [...member.roles.cache.keys()].join(', ');
+  }
+  if (Array.isArray(member.roles)) return member.roles.join(', ');
+  return '';
 }
 
 /** Reads the first `.buildplate` attachment of a message, or null. */
@@ -288,6 +312,11 @@ export async function startBot(config = loadConfig()) {
       // Buttons are gated to the curator role (the only role gate left —
       // submissions themselves are open to everyone).
       if (!hasCuratorRole(interaction.member, config.allowedRoleId)) {
+        console.warn(
+          `[bot] Curator check failed for user ${interaction.user.id}: expected role ` +
+            `${config.allowedRoleId}, member roles [${memberRoleIds(interaction.member) || 'none'}] ` +
+            '— check the ALLOWED_ROLE_ID environment variable.'
+        );
         await interaction.reply({ content: REPLY_BUTTON_NO_ROLE, ephemeral: true });
         return;
       }

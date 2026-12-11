@@ -11,7 +11,9 @@ import {
   buildApprovalDm,
   formatBytes,
   hasCuratorRole,
+  memberRoleIds,
 } from '../src/bot.js';
+import { Collection, GuildMemberRoleManager } from 'discord.js';
 import { siteBaseForBranch } from '../src/config.js';
 
 test('the size-limit reply is exactly the spec text', () => {
@@ -62,4 +64,28 @@ test('hasCuratorRole handles cached members, API members and nulls', () => {
   assert.equal(hasCuratorRole(null, '42'), false);
   assert.equal(hasCuratorRole({}, '42'), false);
   assert.equal(hasCuratorRole({ roles: null }, '42'), false);
+});
+
+test('hasCuratorRole accepts a real GuildMember (GuildMemberRoleManager, roles.cache)', () => {
+  // Regression guard: GuildMemberRoleManager has NO has() — the id
+  // Collection lives on .cache. Checking roles.has() first used to make
+  // EVERY curator click fail with REPLY_BUTTON_NO_ROLE.
+  assert.equal(typeof GuildMemberRoleManager.prototype.has, 'undefined');
+
+  const manager = { cache: new Collection([['42', { id: '42' }]]) };
+  assert.equal(hasCuratorRole({ roles: manager }, '42'), true);
+  assert.equal(hasCuratorRole({ roles: manager }, '99'), false);
+  // The exact manager shape with an empty cache (member with no roles).
+  assert.equal(hasCuratorRole({ roles: { cache: new Collection() } }, '42'), false);
+});
+
+test('memberRoleIds lists ids for the diagnostic log line', () => {
+  const manager = { cache: new Collection([
+    ['42', { id: '42' }],
+    ['7', { id: '7' }],
+  ]) };
+  assert.equal(memberRoleIds({ roles: manager }), '42, 7');
+  assert.equal(memberRoleIds({ roles: ['42', '7'] }), '42, 7');
+  assert.equal(memberRoleIds(null), '');
+  assert.equal(memberRoleIds({ roles: { cache: new Collection() } }), '');
 });
