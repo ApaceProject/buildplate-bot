@@ -121,6 +121,25 @@ npm start
 The bot logs in, watches the intake channel, and processes submissions until
 stopped.
 
+## Deploy
+
+Three options — all read the same configuration, and the container
+environment always wins over a `.env` file (`src/config.js` merges both):
+
+- **Coolify, Docker Compose (recommended):** New Resource → Docker Compose →
+  this repo. Paste the filled-in `.env.example` values into the resource's
+  Environment tab (it accepts dotenv format); Coolify writes them to `.env`
+  next to `docker-compose.yml` and `env_file` feeds them to the container.
+- **Coolify, Application:** this repo with the Dockerfile or Nixpacks build
+  pack; set the same variables in the Environment tab.
+- **Anywhere with Docker:** `docker compose up -d --build` with a real `.env`
+  next to `docker-compose.yml`.
+
+The bot is a long-running outbound-only process — no ports, no ingress. A
+crash exits the container and `restart: unless-stopped` brings it back.
+Inside a running container, `docker compose exec buildplate-bot npm run
+check:b2` re-checks the BackBlaze credentials and bucket visibility.
+
 ## Tests
 
 ```bash

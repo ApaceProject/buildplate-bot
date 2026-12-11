@@ -1,0 +1,22 @@
+# Quick deploy for Coolify (resource type: Docker Compose) and local runs.
+#
+# Coolify: create a Docker Compose resource from this repo, then paste the
+# .env.example values (filled in) into the resource's Environment tab —
+# Coolify writes them to an .env file next to this compose file, and the
+# env_file entry below feeds them to the container.
+#
+# Local: put your real .env next to this file, then:
+#   docker compose up -d --build
+
+services:
+  buildplate-bot:
+    build: .
+    restart: unless-stopped
+    # Single Node process: init reaps zombies and forwards signals cleanly.
+    init: true
+    env_file:
+      # required:false so a bare `docker compose up` without .env still starts
+      # (the bot then fails fast on the missing DISCORD_TOKEN, listing
+      # exactly what to fill in).
+      - path: .env
+        required: false

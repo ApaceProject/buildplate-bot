@@ -1,0 +1,11 @@
+# Nixpacks build for Coolify (Application resource, build pack: Nixpacks)
+# or a plain `nixpacks build .`. The Node version comes from package.json
+# ("engines": ">=20").
+
+version = 1
+
+[phases.install]
+cmds = ["npm ci --omit=dev"]
+
+[start]
+cmd = "node src/bot.js"
