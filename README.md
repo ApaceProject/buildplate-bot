@@ -41,13 +41,13 @@ community page uses as the thumbnail. See the shared spec for the full format.
    1. generates a unique 6-character community ID (`XXX-XXX`),
    2. injects the `author` object (`name`, `discordId`, `avatarUrl`) into the
       file's metadata — every other zip entry stays byte-identical,
-   3. uploads the plate file and the thumbnail to the S3 bucket
-      (`<BRANCH>/files/<ID>.buildplate` and `<BRANCH>/files/<ID>.png`, omitted
-      when the plate has no preview),
-   4. prepends the entry to the community catalog `<BRANCH>/index.json` in
-      the same bucket (newest first) — entry URLs are absolute public URLs
-      (virtual-hosted style, e.g.
-      `https://apace-buildplates.s3.filebase.io/dev/files/1BF-1H9.buildplate`),
+   3. commits the plate file and the thumbnail to the GitHub catalog
+      repository (`files/<ID>.buildplate` and `files/<ID>.png` on `BRANCH`,
+      the thumbnail omitted when the plate has no preview),
+   4. prepends the entry to the community catalog `index.json` on the same
+      branch (newest first) — entry URLs are absolute raw URLs
+      (e.g.
+      `https://raw.githubusercontent.com/ApaceProject/buildplates/dev/files/1BF-1H9.buildplate`),
    5. edits the embed to Approved and DMs the author:
       `Your buildplate "<name>" was approved! <base>community.html#<ID>`
       where `<base>` is the deployed website folder of `BRANCH`
@@ -80,45 +80,61 @@ Two channels and one role:
 Enable *Developer Mode* in Discord, then right-click a channel or role to copy
 its ID.
 
+### Storage token
+
+`GITHUB_TOKEN` needs Contents write access to the catalog repository — a
+fine-grained token with repository access to `ApaceProject/buildplates` and
+"Contents: Read and write" permissions works well.
+
 ## Environment variables
 
-The bot reads EXACTLY these nine variables and nothing else — no GitHub
-token, no storage switch. Copy `.env.example` to `.env` and fill it in.
-Never commit the real `.env`.
+The bot reads EXACTLY these seven variables and nothing else. Copy
+`.env.example` to `.env` and fill it in. Never commit the real `.env`.
 
 | Variable | Meaning |
 | --- | --- |
-| `DISCORD_TOKEN` | Bot token. Required to start; not needed for `npm test` or `npm run check:s3`. |
+| `DISCORD_TOKEN` | Bot token. Required to start; not needed for `npm test` or `npm run check:gh`. |
 | `ALLOWED_ROLE_ID` | Curator role: submission right AND approve/reject right. |
 | `PUBLIC_CHANNEL_ID` | Public intake channel. |
 | `PRIVATE_CHANNEL_ID` | Private approval channel. |
-| `S3_ACCESS_KEY_ID` | S3 access key (Filebase: Access Token). |
-| `S3_SECRET_ACCESS_KEY` | S3 secret key (Filebase: Secret key). |
-| `S3_ENDPOINT` | S3 endpoint, e.g. `https://s3.filebase.io`. |
-| `S3_BUCKET` | The bucket holding plates, thumbnails and the catalog, e.g. `apace-buildplates`. |
-| `BRANCH` | Deployment branch: S3 key prefix and website folder for the approval DM (`dev` or `main`). |
+| `GITHUB_TOKEN` | Token with Contents write access to the catalog repository. |
+| `GITHUB_REPO` | The public catalog repository the bot commits to, e.g. `https://github.com/ApaceProject/buildplates` (or `ApaceProject/buildplates`). |
+| `BRANCH` | The catalog repository branch the bot commits to (`dev` or `main`); also the website folder for the approval DM. |
 
 ## Storage
 
-Exactly one storage: an S3-compatible bucket (Filebase) via the AWS SDK
-(`@aws-sdk/client-s3`, path-style requests). The bot never talks to GitHub;
-everything it publishes lives in the bucket:
+Exactly one storage: the **public GitHub catalog repository**
+(`ApaceProject/buildplates`) accessed through the REST Contents API — used
+exactly like a bucket. The bot is the only writer; the website's Community
+page and the Apace panel read the repository anonymously.
+
+Everything the bot publishes lives on the branch named by `BRANCH` (the
+commit target — there is no branch prefix inside the repository paths):
 
 ```
-<BRANCH>/index.json              the community catalog (newest plate first)
-<BRANCH>/files/<ID>.buildplate   plate file (author injected)
-<BRANCH>/files/<ID>.png          thumbnail (extracted preview.png)
+index.json              the community catalog (repo root, newest plate first)
+files/<ID>.buildplate   plate file (author injected)
+files/<ID>.png          thumbnail (extracted preview.png)
 ```
 
-The website's Community page and the Apace panel download the catalog and
-the files anonymously from the bucket's public URLs:
-`https://<bucket>.<endpoint-host>/<BRANCH>/...` — so the bucket must be
-**publicly readable**.
+The repository's own `README.md` is never written to.
 
-> **Filebase note:** on the free plan, public buckets are refused with
-> "Public buckets require a paid subscription". `npm run check:s3` reports
-> the current public-read status; once the plan allows it,
-> `npm run s3:public` flips the bucket to public-read (ACL) and re-checks.
+Index entry URL fields are **absolute raw URLs**:
+`https://raw.githubusercontent.com/ApaceProject/buildplates/<BRANCH>/files/<ID>.buildplate`
+— the repository is public, so the website and the panel download the
+catalog and the files without any token.
+
+Check the whole setup any time with:
+
+```bash
+npm run check:gh
+```
+
+It verifies the token, the repository (and that it is public), the branch and
+a full write round trip on a temporary branch, then probes an anonymous raw
+read — informational only, since raw URLs may lag a minute behind a fresh
+commit. It needs only `GITHUB_TOKEN`, `GITHUB_REPO` and `BRANCH` (no Discord
+variables).
 
 The 1 MB submission limit is a fixed policy (`src/config.js`,
 `MAX_FILE_BYTES`), not an environment variable.
@@ -139,18 +155,20 @@ Three options — all read the same configuration, and the container
 environment always wins over a `.env` file (`src/config.js` merges both):
 
 - **Coolify, Docker Compose (recommended):** New Resource → Docker Compose →
-  this repo. Paste the filled-in `.env.example` values into the resource's
-  Environment tab (it accepts dotenv format); Coolify writes them to `.env`
-  next to `docker-compose.yml` and `env_file` feeds them to the container.
+  this repo. Paste the seven variables from `.env.example` into the
+  resource's Environment tab (it accepts dotenv format); Coolify writes them
+  to `.env` next to `docker-compose.yml` and `env_file` feeds them to the
+  container.
 - **Coolify, Application:** this repo with the Dockerfile or Nixpacks build
-  pack; set the same variables in the Environment tab.
+  pack; set the same seven variables in the Environment tab.
 - **Anywhere with Docker:** `docker compose up -d --build` with a real `.env`
   next to `docker-compose.yml`.
 
 The bot is a long-running outbound-only process — no ports, no ingress. A
 crash exits the container and `restart: unless-stopped` brings it back.
 Inside a running container, `docker compose exec buildplate-bot npm run
-check:s3` re-checks the S3 credentials, the bucket and public readability.
+check:gh` re-checks the GitHub token, the catalog repository and the write
+round trip.
 
 ## Tests
 
@@ -161,19 +179,20 @@ npm test
 Unit tests (node:test) run without network access and without a Discord
 token. They cover ID generation/normalization/collisions, the 1 MB limit,
 plate validation (valid fixture, missing metadata fields, corrupt zip),
-byte-identical author injection, the index update logic against a mocked S3
-client (newest first, unknown fields preserved), the S3 storage adapter and
-the public-URL derivation, and the bot's exact reply texts.
+byte-identical author injection, the GitHub Contents API client against a
+mocked fetch (newest-first index updates with one conflict retry, sha
+handling, branch field in every PUT), the catalog storage adapter against an
+injected fake client (exact paths and commit messages, absolute raw URLs),
+and the bot's exact reply texts.
 
 ## Project layout
 
 ```
-src/config.js    .env loading + fail-fast validation (the nine variables)
+src/config.js    .env loading + fail-fast validation (the seven variables)
 src/id.js        community IDs (XXX-XXX): generate, normalize, collision-check
 src/plate.js     .buildplate zip parsing, validation, preview, author injection
-src/s3.js        S3-compatible client wrapper (AWS SDK) + public URLs
-src/storage.js   S3 storage: publish plates, thumbnails and <BRANCH>/index.json
+src/github.js    GitHub Contents API client + raw public URLs
+src/storage.js   catalog storage: publish plates, thumbnails and index.json
 src/bot.js       the Discord client and the approval flow
-scripts/check-s3.js  S3 credentials, bucket and public-read check
-scripts/s3-public.js makes the bucket publicly readable (PutBucketAcl)
+scripts/check-gh.js  GitHub token, repository, branch and write round-trip check
 ```

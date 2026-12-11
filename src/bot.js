@@ -13,13 +13,16 @@
 //   3. Reject -> a modal with one optional "Rejection reason" text input.
 //      Edit the embed to Rejected; DM the author the reason when given.
 //   4. Approve -> unique community ID -> inject `author` into the plate
-//      metadata (other zip entries byte-identical) -> upload the file and the
-//      thumbnail to the S3 bucket (<BRANCH>/files/<ID>.buildplate and .png)
-//      -> prepend the entry to <BRANCH>/index.json in the same bucket -> edit
-//      the embed to Approved -> DM the author the approval link.
+//      metadata (other zip entries byte-identical) -> commit the file and
+//      the thumbnail to the GitHub catalog repository (files/<ID>.buildplate
+//      and files/<ID>.png on BRANCH) -> prepend the entry to index.json on
+//      the same branch -> edit the embed to Approved -> DM the author the
+//      approval link.
 //
-// Storage: a single S3-compatible bucket (Filebase). The bot never talks to
-// GitHub — the catalog index.json lives in the bucket too (src/storage.js).
+// Storage: the public GitHub catalog repository (GITHUB_REPO, branch BRANCH)
+// via the REST Contents API — the repository is used exactly like a bucket
+// (src/storage.js). The website and the Apace panel read it anonymously;
+// the bot is the only writer.
 //
 // Invariant: the bot NEVER renames channels, edits permissions or topics, or
 // deletes user messages — it only sends its own messages and interactions.
@@ -104,7 +107,7 @@ const COLORS = {
  * pure helpers above without a token or a client.
  *
  * @param {object} [config] pre-loaded config (defaults to loadConfig(), which
- *        requires DISCORD_TOKEN — tests and the S3 check scripts never call this)
+ *        requires DISCORD_TOKEN — tests and the GitHub check script never call this)
  */
 export async function startBot(config = loadConfig()) {
   const storage = createStorage(config);
@@ -157,7 +160,7 @@ export async function startBot(config = loadConfig()) {
   }
 
   client.once(Events.ClientReady, (ready) => {
-    console.log(`[bot] Logged in as ${ready.user.tag} (S3 bucket ${storage.bucket}, prefix ${storage.branch}/).`);
+    console.log(`[bot] Logged in as ${ready.user.tag} (catalog repo ${storage.repo}, branch ${storage.branch}).`);
   });
 
   client.on(Events.MessageCreate, async (message) => {

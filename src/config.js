@@ -1,22 +1,20 @@
 // Configuration: a tiny .env loader (plain fs, no dotenv dependency) plus
 // fail-fast validation with clear English error messages.
 //
-// The bot reads EXACTLY these nine variables and nothing else:
+// The bot reads EXACTLY these seven variables and nothing else:
 //
 //   DISCORD_TOKEN          bot token (only needed to actually start the bot)
 //   PUBLIC_CHANNEL_ID      public intake channel
 //   PRIVATE_CHANNEL_ID     private approval channel
 //   ALLOWED_ROLE_ID        the curator role
-//   S3_ACCESS_KEY_ID       S3 credentials (Filebase)
-//   S3_SECRET_ACCESS_KEY
-//   S3_ENDPOINT            e.g. https://s3.filebase.io
-//   S3_BUCKET              e.g. apace-buildplates
-//   BRANCH                 S3 key prefix + website folder, e.g. dev or main
+//   GITHUB_TOKEN           token with Contents write access to the catalog repo
+//   GITHUB_REPO            the public catalog repository, e.g. ApaceProject/buildplates
+//   BRANCH                 the catalog repo branch the bot commits to (dev or main)
 //
 // Required variables depend on the use case:
 //  - `npm start`        -> loadConfig() with the Discord token required.
 //  - `npm test`         -> tests build their own configs; no token needed.
-//  - `npm run check:s3` -> loadS3Config(): only the five S3/branch vars.
+//  - `npm run check:gh` -> loadGhConfig(): only the three catalog variables.
 //
 // Precedence: real environment variables win over .env values, so a var can
 // be overridden without editing the file.
@@ -34,23 +32,18 @@ const DEFAULT_ENV_PATH = path.join(REPO_ROOT, '.env');
  */
 export const MAX_FILE_BYTES = 1048576;
 
-/** The bot never touches GitHub; this is only where the website is hosted. */
+/** The community website is hosted on GitHub Pages from this origin. */
 const SITE_ORIGIN = 'https://apaceproject.github.io';
 
 /**
- * `BRANCH` is used as an S3 key prefix, so it must not contain a slash (or
- * any character that needs special handling in a key / URL).
+ * `BRANCH` names a branch of the catalog repository and appears in raw
+ * URLs, so it must not contain a slash (or any character that needs special
+ * handling in a URL path).
  */
 const BRANCH_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
-/** Names of the S3/branch variables (the only ones `check:s3` needs). */
-export const S3_VAR_NAMES = Object.freeze([
-  'S3_ACCESS_KEY_ID',
-  'S3_SECRET_ACCESS_KEY',
-  'S3_ENDPOINT',
-  'S3_BUCKET',
-  'BRANCH',
-]);
+/** Names of the catalog-storage variables (the only ones `check:gh` needs). */
+export const GH_VAR_NAMES = Object.freeze(['GITHUB_TOKEN', 'GITHUB_REPO', 'BRANCH']);
 
 /**
  * Base URL of the deployed website for one branch. The approval DM links to
@@ -61,6 +54,36 @@ export const S3_VAR_NAMES = Object.freeze([
  */
 export function siteBaseForBranch(branch) {
   return branch === 'main' ? `${SITE_ORIGIN}/` : `${SITE_ORIGIN}/${branch}/`;
+}
+
+/**
+ * Normalizes a GITHUB_REPO value to "owner/name", or returns null when the
+ * input cannot name a GitHub repository. Accepted shapes:
+ *
+ *   owner/name
+ *   https://github.com/owner/name
+ *   github.com/owner/name
+ *
+ * each with or without a trailing ".git" (and with or without surrounding
+ * whitespace). Two non-empty segments of [A-Za-z0-9_.-] — anything else is a
+ * plain-English config error. Pure function; exported for tests.
+ *
+ * @param {string} input
+ * @returns {string | null} "owner/name" or null
+ */
+export function normalizeRepo(input) {
+  if (typeof input !== 'string') return null;
+  let value = input.trim();
+  if (value === '') return null;
+  value = value
+    .replace(/^(https?:)?\/\//i, '') // drop the protocol of a full URL
+    .replace(/^(www\.)?github\.com\//i, '') // drop the host of a full URL
+    .replace(/\.git$/i, '') // drop a git-style suffix
+    .replace(/\/+$/, ''); // drop trailing slashes
+  const segments = value.split('/');
+  if (segments.length !== 2) return null;
+  if (segments.some((segment) => segment === '' || !/^[A-Za-z0-9_.-]+$/.test(segment))) return null;
+  return segments.join('/');
 }
 
 /**
@@ -121,16 +144,6 @@ function trimmed(value) {
   return isBlank(value) ? null : String(value).trim();
 }
 
-/** True for a parseable absolute http:// or https:// URL with a host. */
-function isAbsoluteHttpUrl(value) {
-  try {
-    const url = new URL(value);
-    return (url.protocol === 'http:' || url.protocol === 'https:') && url.hostname !== '';
-  } catch {
-    return false;
-  }
-}
-
 /** Plain-English problem line for a list of missing variable names. */
 function missingMessage(names) {
   return (
@@ -140,22 +153,24 @@ function missingMessage(names) {
 }
 
 /**
- * Validates the S3/branch part of the configuration (shared by validateConfig
- * and loadS3Config). Appends plain-English problems for invalid values to
- * `problems` and returns the typed values plus the names of missing variables
- * (the caller decides how to report them, so one combined list is printed).
+ * Validates the catalog-storage part of the configuration (shared by
+ * validateConfig and loadGhConfig). Appends plain-English problems for
+ * invalid values to `problems` and returns the typed values plus the names
+ * of missing variables (the caller decides how to report them, so one
+ * combined list is printed).
  *
  * @param {Record<string, string>} vars
  * @param {string[]} problems
- * @returns {{values: object, missing: string[]}}
+ * @returns {{values: {githubToken: string, githubRepo: string, branch: string}, missing: string[]}}
  */
-function validateS3Vars(vars, problems) {
-  const missing = S3_VAR_NAMES.filter((name) => isBlank(vars[name]));
+function validateGhVars(vars, problems) {
+  const missing = GH_VAR_NAMES.filter((name) => isBlank(vars[name]));
 
-  const endpoint = trimmed(vars.S3_ENDPOINT);
-  if (endpoint !== null && !isAbsoluteHttpUrl(endpoint)) {
+  const repo = trimmed(vars.GITHUB_REPO);
+  if (repo !== null && normalizeRepo(repo) === null) {
     problems.push(
-      `S3_ENDPOINT must be an absolute http(s) URL like https://s3.filebase.io (got "${vars.S3_ENDPOINT}").`
+      `GITHUB_REPO must be a GitHub repository like "owner/name" or ` +
+        `"https://github.com/owner/name" (got "${vars.GITHUB_REPO}").`
     );
   }
 
@@ -163,16 +178,14 @@ function validateS3Vars(vars, problems) {
   if (branch !== null && !BRANCH_PATTERN.test(branch)) {
     problems.push(
       `BRANCH must start with a letter or digit and may only contain letters, digits, ".", "_" and "-" ` +
-        `(no slashes — it is used as an S3 key prefix), e.g. "dev" (got "${vars.BRANCH}").`
+        `(no slashes — it names a branch of the catalog repo), e.g. "dev" (got "${vars.BRANCH}").`
     );
   }
 
   return {
     values: {
-      accessKeyId: trimmed(vars.S3_ACCESS_KEY_ID),
-      secretAccessKey: trimmed(vars.S3_SECRET_ACCESS_KEY),
-      endpoint,
-      bucket: trimmed(vars.S3_BUCKET),
+      githubToken: trimmed(vars.GITHUB_TOKEN),
+      githubRepo: repo === null ? null : normalizeRepo(repo),
       branch,
     },
     missing,
@@ -205,29 +218,24 @@ export function validateConfig(vars, { requireDiscordToken = true } = {}) {
   }
   if (requireDiscordToken && isBlank(vars.DISCORD_TOKEN)) missing.push('DISCORD_TOKEN');
 
-  const { values: s3, missing: s3Missing } = validateS3Vars(vars, problems);
-  missing.push(...s3Missing);
+  const { values: gh, missing: ghMissing } = validateGhVars(vars, problems);
+  missing.push(...ghMissing);
   if (missing.length > 0) problems.unshift(missingMessage(missing));
 
   if (problems.length > 0) {
     throw new Error(`Invalid configuration:\n  - ${problems.join('\n  - ')}`);
   }
 
-  const branch = s3.branch;
   return {
     discordToken: vars.DISCORD_TOKEN,
     allowedRoleId: discordIds.ALLOWED_ROLE_ID,
     publicChannelId: discordIds.PUBLIC_CHANNEL_ID,
     privateChannelId: discordIds.PRIVATE_CHANNEL_ID,
-    branch,
-    siteBase: siteBaseForBranch(branch),
+    githubToken: gh.githubToken,
+    githubRepo: gh.githubRepo,
+    branch: gh.branch,
+    siteBase: siteBaseForBranch(gh.branch),
     maxFileBytes: MAX_FILE_BYTES,
-    s3: {
-      accessKeyId: s3.accessKeyId,
-      secretAccessKey: s3.secretAccessKey,
-      endpoint: s3.endpoint,
-      bucket: s3.bucket,
-    },
   };
 }
 
@@ -241,15 +249,16 @@ export function loadConfig({ envPath = DEFAULT_ENV_PATH, requireDiscordToken = t
 }
 
 /**
- * Loads only what the S3 check scripts need: the five S3/branch variables.
- * Deliberately does NOT require the Discord variables.
+ * Loads only what the GitHub check script needs: the three catalog-storage
+ * variables (GITHUB_TOKEN, GITHUB_REPO, BRANCH). Deliberately does NOT
+ * require the Discord variables.
  *
  * @param {{envPath?: string}} [options]
- * @returns {{accessKeyId: string, secretAccessKey: string, endpoint: string, bucket: string, branch: string}}
+ * @returns {{githubToken: string, githubRepo: string, branch: string}}
  */
-export function loadS3Config({ envPath = DEFAULT_ENV_PATH } = {}) {
+export function loadGhConfig({ envPath = DEFAULT_ENV_PATH } = {}) {
   const problems = [];
-  const { values, missing } = validateS3Vars(readEnv(envPath), problems);
+  const { values, missing } = validateGhVars(readEnv(envPath), problems);
   if (missing.length > 0) problems.unshift(missingMessage(missing));
   if (problems.length > 0) {
     throw new Error(`Invalid configuration:\n  - ${problems.join('\n  - ')}`);

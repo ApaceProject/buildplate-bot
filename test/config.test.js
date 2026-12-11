@@ -1,5 +1,5 @@
 // Tests for the config loader: .env parsing, precedence and fail-fast
-// validation with clear English messages for exactly the nine variables the
+// validation with clear English messages for exactly the seven variables the
 // bot reads.
 
 import test from 'node:test';
@@ -10,32 +10,29 @@ import path from 'node:path';
 
 import {
   parseEnvFile,
+  normalizeRepo,
   validateConfig,
   loadConfig,
-  loadS3Config,
+  loadGhConfig,
   siteBaseForBranch,
   MAX_FILE_BYTES,
-  S3_VAR_NAMES,
+  GH_VAR_NAMES,
 } from '../src/config.js';
 
-/** The nine variables — and nothing else — the bot reads. */
+/** The seven variables — and nothing else — the bot reads. */
 const BASE_VARS = {
   DISCORD_TOKEN: 'token',
   ALLOWED_ROLE_ID: '111111111111111111',
   PUBLIC_CHANNEL_ID: '222222222222222222',
   PRIVATE_CHANNEL_ID: '333333333333333333',
-  S3_ACCESS_KEY_ID: 'key-id',
-  S3_SECRET_ACCESS_KEY: 'secret',
-  S3_ENDPOINT: 'https://s3.filebase.io',
-  S3_BUCKET: 'apace-buildplates',
+  GITHUB_TOKEN: 'gh-token',
+  GITHUB_REPO: 'https://github.com/ApaceProject/buildplates',
   BRANCH: 'dev',
 };
 
-const S3_ONLY_VARS = {
-  S3_ACCESS_KEY_ID: 'key-id',
-  S3_SECRET_ACCESS_KEY: 'secret',
-  S3_ENDPOINT: 'https://s3.filebase.io',
-  S3_BUCKET: 'apace-buildplates',
+const GH_ONLY_VARS = {
+  GITHUB_TOKEN: 'gh-token',
+  GITHUB_REPO: 'https://github.com/ApaceProject/buildplates',
   BRANCH: 'dev',
 };
 
@@ -65,8 +62,8 @@ test('parseEnvFile handles comments, quotes, spacing, exports and CRLF', () => {
       '# full line comment',
       '',
       'DISCORD_TOKEN=abc123',
-      ' export S3_SECRET_ACCESS_KEY="quoted value" # trailing comment',
-      "S3_ENDPOINT = 'single quoted'",
+      ' export GITHUB_TOKEN="quoted value" # trailing comment',
+      "GITHUB_REPO = 'single quoted'",
       'ALLOWED_ROLE_ID=123',
       'this line is invalid',
       '=also invalid',
@@ -74,54 +71,46 @@ test('parseEnvFile handles comments, quotes, spacing, exports and CRLF', () => {
     ].join('\r\n')
   );
   assert.equal(vars.DISCORD_TOKEN, 'abc123');
-  assert.equal(vars.S3_SECRET_ACCESS_KEY, 'quoted value');
-  assert.equal(vars.S3_ENDPOINT, 'single quoted');
+  assert.equal(vars.GITHUB_TOKEN, 'quoted value');
+  assert.equal(vars.GITHUB_REPO, 'single quoted');
   assert.equal(vars.ALLOWED_ROLE_ID, '123');
   assert.equal(vars.BRANCH, 'dev');
   assert.equal(Object.keys(vars).length, 5); // invalid lines are dropped
 });
 
-test('validateConfig accepts the nine variables and builds the typed config', () => {
+test('validateConfig accepts the seven variables and builds the typed config', () => {
   const config = validateConfig(BASE_VARS);
   assert.equal(config.discordToken, 'token');
   assert.equal(config.allowedRoleId, '111111111111111111');
   assert.equal(config.publicChannelId, '222222222222222222');
   assert.equal(config.privateChannelId, '333333333333333333');
+  assert.equal(config.githubToken, 'gh-token');
+  assert.equal(config.githubRepo, 'ApaceProject/buildplates'); // normalized
   assert.equal(config.branch, 'dev');
   assert.equal(config.siteBase, 'https://apaceproject.github.io/dev/');
   assert.equal(config.maxFileBytes, MAX_FILE_BYTES);
   assert.equal(config.maxFileBytes, 1048576); // 1 MiB, hardcoded
-  assert.deepEqual(config.s3, {
-    accessKeyId: 'key-id',
-    secretAccessKey: 'secret',
-    endpoint: 'https://s3.filebase.io',
-    bucket: 'apace-buildplates',
-  });
 });
 
 test('values are trimmed', () => {
-  const config = validateConfig({ ...BASE_VARS, S3_BUCKET: ' my-bucket ', BRANCH: ' main ' });
-  assert.equal(config.s3.bucket, 'my-bucket');
+  const config = validateConfig({ ...BASE_VARS, GITHUB_REPO: ' ApaceProject/buildplates ', BRANCH: ' main ' });
+  assert.equal(config.githubRepo, 'ApaceProject/buildplates');
   assert.equal(config.branch, 'main');
 });
 
-test('retired variables (STORAGE, GITHUB_TOKEN, B2..., SITE_BASE, MAX_FILE_BYTES) are ignored', () => {
+test('extra variables have no effect on the resulting config', () => {
   const config = validateConfig({
     ...BASE_VARS,
-    STORAGE: 'b2',
-    GITHUB_TOKEN: 'gh',
     WEBSITE_REPO: 'owner/name',
     WEBSITE_BRANCH: 'other',
     SITE_BASE: 'https://example.org/',
     MAX_FILE_BYTES: '999',
-    B2_KEY_ID: 'k',
-    B2_APPLICATION_KEY: 'a',
-    B2_BUCKET: 'bucket',
+    SOMETHING_ELSE: 'x',
   });
   // None of them has any effect on the resulting config.
   assert.equal(config.siteBase, 'https://apaceproject.github.io/dev/');
   assert.equal(config.maxFileBytes, 1048576);
-  for (const key of ['storage', 'githubToken', 'websiteRepo', 'websiteBranch', 'b2']) {
+  for (const key of ['websiteRepo', 'websiteBranch', 'siteBaseOverride', 'somethingElse']) {
     assert.equal(key in config, false, key);
   }
 });
@@ -135,13 +124,60 @@ test('siteBaseForBranch: main is served at the site root, every other branch in 
   assert.equal(validateConfig({ ...BASE_VARS, BRANCH: 'main' }).siteBase, 'https://apaceproject.github.io/');
 });
 
+// --------------------------------------------------------------- normalizeRepo
+
+test('normalizeRepo accepts owner/name, full URLs and .git suffixes', () => {
+  assert.equal(normalizeRepo('ApaceProject/buildplates'), 'ApaceProject/buildplates');
+  assert.equal(normalizeRepo('https://github.com/ApaceProject/buildplates'), 'ApaceProject/buildplates');
+  assert.equal(normalizeRepo('http://github.com/ApaceProject/buildplates'), 'ApaceProject/buildplates');
+  assert.equal(normalizeRepo('github.com/ApaceProject/buildplates'), 'ApaceProject/buildplates');
+  assert.equal(normalizeRepo('https://github.com/ApaceProject/buildplates.git'), 'ApaceProject/buildplates');
+  assert.equal(normalizeRepo('github.com/ApaceProject/buildplates.git'), 'ApaceProject/buildplates');
+  assert.equal(normalizeRepo('ApaceProject/buildplates.git'), 'ApaceProject/buildplates');
+  assert.equal(normalizeRepo('  ApaceProject/buildplates  '), 'ApaceProject/buildplates');
+  // Case is kept as-is; both forms stay valid.
+  assert.equal(normalizeRepo('apaceproject/BuildPlates'), 'apaceproject/BuildPlates');
+});
+
+test('normalizeRepo returns null for junk', () => {
+  for (const junk of [
+    '',
+    '   ',
+    'ApaceProject',
+    'ApaceProject/buildplates/extra',
+    'https://github.com/ApaceProject',
+    'git@github.com:ApaceProject/buildplates.git',
+    'https://gitlab.com/owner/name',
+    'owner name',
+    'owner/name with spaces',
+    'owner/name$',
+    'owner//name',
+    null,
+    undefined,
+    42,
+  ]) {
+    assert.equal(normalizeRepo(junk), null, `expected null for ${JSON.stringify(junk)}`);
+  }
+});
+
+test('GITHUB_REPO must normalize — the error shows the got value', () => {
+  for (const bad of ['ApaceProject', 'owner/name/extra', 'owner name', 'https://gitlab.com/owner/name']) {
+    assert.throws(
+      () => validateConfig({ ...BASE_VARS, GITHUB_REPO: bad }),
+      new RegExp(`GITHUB_REPO must be a GitHub repository .*\\(got "${escapeRegExp(bad)}"\\)`)
+    );
+  }
+});
+
+// ------------------------------------------------------------------ validation
+
 test('every required variable is listed when missing (all at once, in English)', () => {
   const expected = [
     'ALLOWED_ROLE_ID',
     'PUBLIC_CHANNEL_ID',
     'PRIVATE_CHANNEL_ID',
     'DISCORD_TOKEN',
-    ...S3_VAR_NAMES,
+    ...GH_VAR_NAMES,
   ];
   for (const vars of [
     {}, // nothing at all
@@ -166,14 +202,14 @@ test('every invalid value is reported together with the missing ones', () => {
         ...BASE_VARS,
         DISCORD_TOKEN: '',
         PUBLIC_CHANNEL_ID: 'general',
-        S3_ENDPOINT: 's3.filebase.io',
+        GITHUB_TOKEN: '',
+        GITHUB_REPO: 'not a repo',
         BRANCH: 'features/dev',
-        S3_BUCKET: '',
       }),
     (error) => {
-      assert.match(error.message, /Missing required environment variable\(s\): DISCORD_TOKEN, S3_BUCKET\./);
+      assert.match(error.message, /Missing required environment variable\(s\): DISCORD_TOKEN, GITHUB_TOKEN\./);
       assert.match(error.message, /PUBLIC_CHANNEL_ID must be a numeric Discord ID \(got "general"\)/);
-      assert.match(error.message, /S3_ENDPOINT must be an absolute http\(s\) URL/);
+      assert.match(error.message, /GITHUB_REPO must be a GitHub repository/);
       assert.match(error.message, /BRANCH must start with a letter or digit/);
       return true;
     }
@@ -198,25 +234,7 @@ test('Discord IDs must be numeric', () => {
   }
 });
 
-test('S3_ENDPOINT must be an absolute http(s) URL', () => {
-  for (const endpoint of ['s3.filebase.io', 'ftp://s3.filebase.io', 'https://', 'not a url']) {
-    assert.throws(
-      () => validateConfig({ ...BASE_VARS, S3_ENDPOINT: endpoint }),
-      new RegExp(`S3_ENDPOINT must be an absolute http\\(s\\) URL.*\\(got "${escapeRegExp(endpoint)}"\\)`)
-    );
-  }
-  // http and a port are fine (e.g. a local MinIO); a trailing slash too.
-  assert.equal(
-    validateConfig({ ...BASE_VARS, S3_ENDPOINT: 'http://127.0.0.1:9000' }).s3.endpoint,
-    'http://127.0.0.1:9000'
-  );
-  assert.equal(
-    validateConfig({ ...BASE_VARS, S3_ENDPOINT: 'https://s3.filebase.io/' }).s3.endpoint,
-    'https://s3.filebase.io/'
-  );
-});
-
-test('BRANCH must be a safe S3 key prefix (no slashes)', () => {
+test('BRANCH must be a safe branch name (no slashes)', () => {
   for (const branch of ['features/dev', '/dev', '../dev', '-dev', '.dev', 'my branch', 'dev#1']) {
     assert.throws(
       () => validateConfig({ ...BASE_VARS, BRANCH: branch }),
@@ -233,25 +251,25 @@ test('BRANCH must be a safe S3 key prefix (no slashes)', () => {
   }
 });
 
-test('loadS3Config needs only the five S3/branch variables (no Discord variables)', () => {
-  assert.deepEqual(loadS3Config({ envPath: writeEnv(S3_ONLY_VARS) }), {
-    accessKeyId: 'key-id',
-    secretAccessKey: 'secret',
-    endpoint: 'https://s3.filebase.io',
-    bucket: 'apace-buildplates',
+// ---------------------------------------------------------------- loadGhConfig
+
+test('loadGhConfig needs only the three catalog variables (no Discord variables)', () => {
+  assert.deepEqual(loadGhConfig({ envPath: writeEnv(GH_ONLY_VARS) }), {
+    githubToken: 'gh-token',
+    githubRepo: 'ApaceProject/buildplates',
     branch: 'dev',
   });
 });
 
-test('loadS3Config lists every missing S3/branch variable and nothing else', () => {
+test('loadGhConfig lists every missing catalog variable and nothing else', () => {
   const envPath = path.join(os.tmpdir(), `buildplate-bot-missing-${process.pid}.env`);
   fs.rmSync(envPath, { force: true });
   assert.throws(
-    () => loadS3Config({ envPath }),
+    () => loadGhConfig({ envPath }),
     (error) => {
       assert.match(
         error.message,
-        /Missing required environment variable\(s\): S3_ACCESS_KEY_ID, S3_SECRET_ACCESS_KEY, S3_ENDPOINT, S3_BUCKET, BRANCH\./
+        /Missing required environment variable\(s\): GITHUB_TOKEN, GITHUB_REPO, BRANCH\./
       );
       assert.doesNotMatch(error.message, /DISCORD_TOKEN|CHANNEL|ROLE/);
       return true;
@@ -259,24 +277,26 @@ test('loadS3Config lists every missing S3/branch variable and nothing else', () 
   );
 });
 
-test('loadS3Config validates the endpoint and the branch like the full config', () => {
+test('loadGhConfig validates the repository and the branch like the full config', () => {
   assert.throws(
-    () => loadS3Config({ envPath: writeEnv({ ...S3_ONLY_VARS, S3_ENDPOINT: 'filebase' }) }),
-    /S3_ENDPOINT must be an absolute http\(s\) URL/
+    () => loadGhConfig({ envPath: writeEnv({ ...GH_ONLY_VARS, GITHUB_REPO: 'ApaceProject' }) }),
+    /GITHUB_REPO must be a GitHub repository/
   );
   assert.throws(
-    () => loadS3Config({ envPath: writeEnv({ ...S3_ONLY_VARS, BRANCH: 'a/b' }) }),
+    () => loadGhConfig({ envPath: writeEnv({ ...GH_ONLY_VARS, BRANCH: 'a/b' }) }),
     /BRANCH must start with a letter or digit/
   );
 });
+
+// ------------------------------------------------------------------ loadConfig
 
 test('loadConfig reads a .env file and lets process.env win', () => {
   const envPath = writeEnv(BASE_VARS);
   // File values.
   const config = loadConfig({ envPath });
   assert.equal(config.discordToken, 'token');
-  assert.equal(config.s3.accessKeyId, 'key-id');
-  assert.equal(config.s3.secretAccessKey, 'secret');
+  assert.equal(config.githubToken, 'gh-token');
+  assert.equal(config.githubRepo, 'ApaceProject/buildplates');
   assert.equal(config.branch, 'dev');
   assert.equal(config.siteBase, 'https://apaceproject.github.io/dev/');
   // Real env overrides the file.

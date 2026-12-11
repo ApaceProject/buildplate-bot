@@ -1,0 +1,238 @@
+// GitHub REST Contents API client for the public catalog repository — the
+// bot's "bucket". Approved buildplates are committed to one branch of the
+// repository (GITHUB_REPO + BRANCH); the repo is public, so the website and
+// the Apace panel read everything anonymously.
+//
+// Repo layout (no branch prefix inside the paths — the branch is the commit
+// target, exactly like the old key prefix was):
+//
+//   index.json              the community catalog (repo root, newest first)
+//   files/<ID>.buildplate   plate file (author injected)
+//   files/<ID>.png          thumbnail (extracted preview.png)
+//
+// The Contents API round trip is: GET the file (for its sha), then PUT the
+// new base64 content with that sha. Files are <= 1 MB by bot policy, which
+// the Contents API handles fine. Every PUT body carries "branch" — without
+// it the commit would land on the repository's DEFAULT branch, not ours.
+//
+// fetch is injectable (fetchImpl) so tests run without network.
+
+const GITHUB_API_BASE = 'https://api.github.com';
+const RAW_BASE = 'https://raw.githubusercontent.com';
+
+/** Repo-relative path of the community catalog (repository root). */
+export const INDEX_PATH = 'index.json';
+
+/** Directory holding the plate files and thumbnails. */
+export const FILES_DIR = 'files';
+
+/** schemaVersion written by this bot (unknown top-level fields are preserved). */
+export const INDEX_SCHEMA_VERSION = 1;
+
+/**
+ * Absolute public raw URL of one file on one branch — what the website and
+ * the Apace panel download anonymously. Pure function; no network.
+ *
+ *   rawUrlFor('ApaceProject/buildplates', 'dev', 'files/1BF-1H9.buildplate')
+ *   // -> https://raw.githubusercontent.com/ApaceProject/buildplates/dev/files/1BF-1H9.buildplate
+ *
+ * @param {string} repo "owner/name"
+ * @param {string} branch
+ * @param {string} path repo-relative path
+ * @returns {string}
+ */
+export function rawUrlFor(repo, branch, path) {
+  const encodedRepo = String(repo).split('/').map(encodeURIComponent).join('/');
+  const encodedPath = String(path).split('/').map(encodeURIComponent).join('/');
+  return `${RAW_BASE}/${encodedRepo}/${encodeURIComponent(branch)}/${encodedPath}`;
+}
+
+/**
+ * Prepend helper — pure, exported for tests.
+ *
+ * Builds the next index state: `entry` goes FIRST (newest approved first),
+ * every other plate entry and every unknown top-level field of the previous
+ * index is preserved untouched (forward compatibility: a future
+ * schemaVersion 2 file must survive a bot that only knows v1).
+ *
+ * @param {object} index the current index (may be missing plates/schemaVersion)
+ * @param {object} entry the new plate entry
+ * @returns {object} the new index
+ */
+export function addToIndex(index, entry) {
+  const previous = index === null || typeof index !== 'object' ? {} : index;
+  const plates = Array.isArray(previous.plates) ? previous.plates : [];
+  const next = { ...previous };
+  if (next.schemaVersion === undefined) next.schemaVersion = INDEX_SCHEMA_VERSION;
+  next.plates = [entry, ...plates];
+  return next;
+}
+
+/** Short excerpt of an error body, so thrown messages stay readable. */
+function excerpt(text, max = 200) {
+  const flat = String(text).replace(/\s+/g, ' ').trim();
+  return flat.length <= max ? flat : `${flat.slice(0, max)}…`;
+}
+
+/** Decodes a Contents API file object to a Buffer (base64 with newlines). */
+function decodeContentFile(data, path) {
+  if (data === null || typeof data !== 'object' || Array.isArray(data) || data.encoding !== 'base64' || typeof data.content !== 'string') {
+    throw new Error(`${path} is not a regular file (unexpected Contents API answer).`);
+  }
+  return Buffer.from(data.content.replace(/\n/g, ''), 'base64');
+}
+
+/** JSON.parse + "is a JSON object" check for the catalog. */
+function parseIndexBuffer(buffer) {
+  const index = JSON.parse(buffer.toString('utf8'));
+  if (index === null || typeof index !== 'object' || Array.isArray(index)) {
+    throw new Error(`${INDEX_PATH} does not contain a JSON object.`);
+  }
+  return index;
+}
+
+/**
+ * Creates a GitHub Contents API client bound to one repository and branch.
+ *
+ * @param {object} options
+ * @param {string} options.token token with Contents write access to the repo
+ * @param {string} options.repo the catalog repository ("owner/name")
+ * @param {string} options.branch the branch every commit goes to
+ * @param {typeof fetch} [options.fetchImpl] injectable for tests
+ */
+export function createGitHubClient({ token, repo, branch, fetchImpl = fetch }) {
+  if (!token || !repo || !branch) {
+    throw new Error('createGitHubClient needs a token, a repo ("owner/name") and a branch.');
+  }
+  if (typeof fetchImpl !== 'function') {
+    throw new Error('createGitHubClient needs a fetch implementation.');
+  }
+
+  /** Encodes a repo-relative path for the Contents API (segments, not the slashes). */
+  function encodePath(path) {
+    return String(path).split('/').map(encodeURIComponent).join('/');
+  }
+
+  /**
+   * Performs one Contents API request. 404 → null; every other failure
+   * throws with the HTTP status and an excerpt of the body. This is the
+   * only place API URLs are built.
+   *
+   * @param {string} method
+   * @param {string} path repo-relative path
+   * @param {{body?: object, ref?: string}} [options]
+   */
+  async function request(method, path, { body, ref } = {}) {
+    const url = new URL(`${GITHUB_API_BASE}/repos/${repo}/contents/${encodePath(path)}`);
+    if (ref !== undefined) url.searchParams.set('ref', ref);
+    const response = await fetchImpl(url.href, {
+      method,
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: 'application/vnd.github+json',
+        'X-GitHub-Api-Version': '2022-11-28',
+        'User-Agent': 'buildplate-bot',
+        ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
+      },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+    if (response.status === 404) return null;
+    if (!response.ok) {
+      const text = await response.text().catch(() => '');
+      const error = new Error(
+        `GitHub API ${method} ${path} failed: HTTP ${response.status} — ${excerpt(text)}`
+      );
+      error.status = response.status;
+      throw error;
+    }
+    return response.status === 204 ? null : response.json();
+  }
+
+  return {
+    /** The bound repository ("owner/name") and branch. */
+    repo,
+    branch,
+
+    /**
+     * Commits one file (base64). Reads the current sha first, so a missing
+     * file is created and an existing one is updated. The PUT body always
+     * carries "branch" — otherwise the commit lands on the default branch.
+     *
+     * @param {string} path repo-relative path
+     * @param {Buffer} buffer the new content
+     * @param {string} message commit message
+     * @returns {Promise<string | null>} the new blob sha (when the API answers one)
+     */
+    async putFile(path, buffer, message) {
+      const current = await request('GET', path, { ref: branch });
+      const body = {
+        message,
+        content: buffer.toString('base64'),
+        branch, // REQUIRED: the commit target — never the repo's default branch
+        ...(current === null ? {} : { sha: current.sha }),
+      };
+      const data = await request('PUT', path, { body });
+      return data?.content?.sha ?? null;
+    },
+
+    /**
+     * Reads the community catalog (index.json on the bound branch). A
+     * missing file seeds an empty catalog. Unknown fields and a future
+     * schemaVersion are preserved by updateIndex.
+     *
+     * @returns {Promise<object>} the parsed catalog
+     */
+    async getIndex() {
+      const data = await request('GET', INDEX_PATH, { ref: branch });
+      if (data === null) return { schemaVersion: INDEX_SCHEMA_VERSION, plates: [] };
+      return parseIndexBuffer(decodeContentFile(data, INDEX_PATH));
+    },
+
+    /**
+     * Prepends one plate entry to index.json (newest first) and commits it.
+     * Read-modify-write with ONE retry when a concurrent commit moved the
+     * file between our GET and our PUT (GitHub answers 409 or 422 then).
+     *
+     * @param {object} entry the new plate entry
+     */
+    async updateIndex(entry) {
+      const message = `community: add buildplate ${entry.id} ("${entry.name}")`;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        // Fresh GET on every attempt: the retry must re-read the sha.
+        const data = await request('GET', INDEX_PATH, { ref: branch });
+        const index =
+          data === null ? { schemaVersion: INDEX_SCHEMA_VERSION, plates: [] } : parseIndexBuffer(decodeContentFile(data, INDEX_PATH));
+        const body = {
+          message,
+          content: Buffer.from(`${JSON.stringify(addToIndex(index, entry), null, 2)}\n`, 'utf8').toString('base64'),
+          branch,
+          ...(data === null ? {} : { sha: data.sha }),
+        };
+        try {
+          await request('PUT', INDEX_PATH, { body });
+          return;
+        } catch (error) {
+          if ((error.status === 409 || error.status === 422) && attempt === 0) continue; // one retry
+          throw error;
+        }
+      }
+    },
+
+    /**
+     * Lists the file names under files/ on the bound branch. A missing
+     * directory (404 — nothing published yet) is an empty list. The Contents
+     * API lists a directory in one call; the catalog stays far below its
+     * 1000-entry limit.
+     *
+     * @returns {Promise<string[]>} file names, e.g. ["1BF-1H9.buildplate"]
+     */
+    async listFiles() {
+      const data = await request('GET', FILES_DIR, { ref: branch });
+      if (data === null) return [];
+      if (!Array.isArray(data)) {
+        throw new Error(`${FILES_DIR} is not a directory (unexpected Contents API answer).`);
+      }
+      return data.map((item) => item?.name).filter((name) => name !== undefined);
+    },
+  };
+}
