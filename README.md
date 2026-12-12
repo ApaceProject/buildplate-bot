@@ -57,7 +57,10 @@ community page uses as the thumbnail. See the shared spec for the full format.
       `https://raw.githubusercontent.com/ApaceProject/buildplates/dev/files/1BF-1H9.buildplate`),
       and the entry records the plate's two content fingerprints
       (`sha256` of the published file, `sourceSha256` of the submitted
-      bytes) so a byte-identical resubmission is recognized later,
+      bytes) so a byte-identical resubmission is recognized later. The
+      entry's `author` carries the submitter's Discord ID — the
+      author's unforgeable identity (a display name can be faked, an
+      ID cannot), which the website's author profiles key on,
    5. edits the embed to Approved and DMs the author:
       `Your buildplate "<name>" was approved! <base>community.html#<ID>`
       where `<base>` is the deployed website folder of `BRANCH`
