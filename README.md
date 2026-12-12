@@ -64,6 +64,28 @@ community page uses as the thumbnail. See the shared spec for the full format.
       (`main` → `https://apaceproject.github.io/`, otherwise
       `https://apaceproject.github.io/<BRANCH>/`).
 
+## Serving a published plate: `!plate <ID>`
+
+The one text command the bot has — for the same **curator** role that gates
+the review buttons. A curator types it in the public intake channel or the
+private review channel:
+
+```
+!plate DLY-0BN
+```
+
+The bot looks the ID up in the catalog (any display form works — `dly0bn`,
+`DLY 0BN`… all normalize to `DLY-0BN`), downloads the plate and answers with
+the `.buildplate` file **as an attachment**, plus an embed carrying the
+plate's name, type, price, tags, author, file size, approval date, the
+`XXX-XXX` community code, the site link — and the preview.png rendered
+INSIDE the embed (the same single-picture binding the review embeds use).
+
+Replies: a missing/malformed ID gets the usage text; a non-curator gets
+`Only curators can serve catalog buildplates.`; an unknown ID gets a "no
+buildplate … in the catalog" note; a failed catalog read or download is
+reported instead of silently half-serving.
+
 ## Setup
 
 ### Discord application

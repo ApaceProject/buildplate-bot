@@ -330,6 +330,44 @@ test('listUsedIds on an empty catalog (no index, no files) returns nothing', asy
   assert.deepEqual(await makeStorage(fakeGitHub()).listUsedIds(), []);
 });
 
+// -------------------------------------------------------------- findEntryById
+
+test('findEntryById matches any display form of the ID', async () => {
+  const github = fakeGitHub({
+    index: {
+      schemaVersion: 1,
+      plates: [
+        { id: '1BF-1H9', name: 'The Ruined Shrine' },
+        { id: 'DLY-0BN', name: 'Desert Dirt House' },
+      ],
+    },
+  });
+  const storage = makeStorage(github);
+
+  // Every typed form normalizes to XXX-XXX before the lookup — spaces and
+  // dashes are stripped ('dly 0bn' -> 'DLY0BN' -> 'DLY-0BN').
+  assert.equal((await storage.findEntryById('DLY-0BN')).name, 'Desert Dirt House');
+  assert.equal((await storage.findEntryById('dly0bn')).name, 'Desert Dirt House');
+  assert.equal((await storage.findEntryById('dly 0bn')).name, 'Desert Dirt House');
+  assert.equal(await storage.findEntryById('dly 0bn7'), null); // 7 alnum chars — not an ID
+  assert.deepEqual(await storage.findEntryById('1bf1h9'), await storage.findEntryById('1BF-1H9'));
+});
+
+test('findEntryById returns null for unknown IDs, bad input and an empty catalog', async () => {
+  const github = fakeGitHub({ index: { schemaVersion: 1, plates: [{ id: '1BF-1H9' }] } });
+  const storage = makeStorage(github);
+
+  assert.equal(await storage.findEntryById('ZZZ-999'), null);
+  assert.equal(await storage.findEntryById(''), null);
+  assert.equal(await storage.findEntryById(null), null);
+  assert.equal(await storage.findEntryById(undefined), null);
+  // Entries with a non-ID id never match (normalizeId returns null for them
+  // — null !== normalized, so no accidental hit).
+  assert.equal(await makeStorage(fakeGitHub({ index: { plates: [{ id: null }] } })).findEntryById('1BF-1H9'), null);
+  // An empty catalog is null, not a throw.
+  assert.equal(await makeStorage(fakeGitHub()).findEntryById('1BF-1H9'), null);
+});
+
 // -------------------------------------------------------------- findDuplicate
 
 test('findDuplicate matches either fingerprint of a fingerprinted entry', async () => {

@@ -34,6 +34,13 @@
 //      approval link. On failure the embed goes dark
 //      red with the error and the buttons come back live for a retry (the
 //      submission stays pending).
+//   6. `!plate <ID>` — the SAME curator role can command the bot to serve
+//      any PUBLISHED plate straight from the catalog: the bot downloads
+//      files/<ID>.buildplate and posts it back into the channel as an
+//      attachment, with an embed (name, type, price, tags, author, the
+//      preview rendered INSIDE the embed via attachment://preview.png, the
+//      community code and the site link). Works in both the public intake
+//      and the private review channel.
 //
 // Storage: the public GitHub catalog repository (GITHUB_REPO, branch BRANCH)
 // via the REST Contents API — the repository is used exactly like a bucket
@@ -61,7 +68,7 @@ import {
 
 import { loadConfig } from './config.js';
 import { sha256Hex } from './hash.js';
-import { generateUniqueId } from './id.js';
+import { generateUniqueId, normalizeId } from './id.js';
 import { validatePlate, injectAuthor } from './plate.js';
 import { createStorage } from './storage.js';
 
@@ -69,6 +76,107 @@ import { createStorage } from './storage.js';
 export const REPLY_TOO_BIG = 'File too big (max 1 MB).';
 /** Ephemeral refusal for non-curators clicking the review buttons. */
 export const REPLY_BUTTON_NO_ROLE = 'Only curators can review buildplates.';
+
+/** Prefix of the catalog serve command (case-insensitive): `!plate DLY-0BN`. */
+export const PLATE_COMMAND = '!plate';
+
+/** Reply for `!plate` with a missing or malformed ID. */
+export const REPLY_PLATE_USAGE =
+  'Usage: !plate <ID> — e.g. `!plate DLY-0BN` (curators only).';
+
+/** Reply when a non-curator types the serve command. */
+export const REPLY_SERVE_NO_ROLE = 'Only curators can serve catalog buildplates.';
+
+/**
+ * Reply when the requested ID is not in the catalog.
+ *
+ * @param {string} id the normalized community ID that was requested
+ */
+export function buildNotFoundReply(id) {
+  return `No buildplate ${id} in the catalog — the code may be mistyped, or the plate was never approved.`;
+}
+
+/**
+ * Parses a `!plate <ID>` command out of a message's text.
+ *
+ * Returns null when the message is NOT the command at all (the intake flow
+ * then carries on as before). Returns `{ id }` for the command — `id` is the
+ * normalized community ID (`XXX-XXX`, src/id.js normalizeId) or null when
+ * the argument is missing or malformed, which gets the usage reply.
+ *
+ * `!plate DLY-0BN`, `!PLATE dly0bn` and `!plate 1bf1h9` all normalize to
+ * `DLY-0BN`; extra or missing words are usage errors, not silent no-ops —
+ * a curator typing the command should always see it answered.
+ *
+ * @param {string} content message text
+ * @returns {{id: string | null} | null}
+ */
+export function parsePlateCommand(content) {
+  if (typeof content !== 'string') return null;
+  const parts = content.trim().split(/\s+/);
+  if (parts.length === 0 || parts[0] === '') return null;
+  if (parts[0].toLowerCase() !== PLATE_COMMAND) return null;
+  if (parts.length !== 2) return { id: null };
+  return { id: normalizeId(parts[1]) };
+}
+
+/**
+ * The embed the `!plate <ID>` command replies with: everything known about
+ * the published plate, plus the site link. Pure function — the preview rides
+ * along as the message upload; `hasPreview` switches the
+ * `attachment://preview.png` image on (the same binding reviewEmbed uses, so
+ * the picture renders exactly once, INSIDE the embed).
+ *
+ * Every entry field is checked before use — an unknown or missing field
+ * degrades to a placeholder, never a throw.
+ *
+ * @param {object} entry the catalog index entry
+ * @param {string} siteBase deployed website folder of the branch (config.siteBase)
+ * @param {boolean} [hasPreview] whether a preview.png upload rides along
+ * @returns {import('discord.js').EmbedBuilder}
+ */
+export function plateServeEmbed(entry, siteBase, hasPreview = false) {
+  const base = siteBase.endsWith('/') ? siteBase : `${siteBase}/`;
+  const id = typeof entry?.id === 'string' ? entry.id : '';
+  const name = (typeof entry?.name === 'string' && entry.name) || 'Unnamed buildplate';
+
+  const embed = new EmbedBuilder().setColor(COLORS.approved).setTitle(name);
+  if (id !== '') embed.setURL(`${base}community.html#${id}`);
+  if (typeof entry?.description === 'string' && entry.description) {
+    embed.setDescription(entry.description.slice(0, 4096));
+  }
+
+  embed.addFields(
+    { name: 'Type', value: (typeof entry?.type === 'string' && entry.type) || '—', inline: true },
+    {
+      name: 'Price',
+      value: typeof entry?.price === 'number' && entry.price > 0 ? `${entry.price} rubies` : 'Free',
+      inline: true,
+    },
+    { name: 'Community code', value: `\`${id || '—'}\` — import it in the Apace panel` }
+  );
+
+  const tags = (Array.isArray(entry?.tags) ? entry.tags : [])
+    .filter((tag) => typeof tag === 'string' && tag)
+    .join(', ')
+    .slice(0, 1024);
+  if (tags !== '') embed.addFields({ name: 'Tags', value: tags });
+
+  const author = entry?.author && typeof entry.author === 'object' ? entry.author : {};
+  const authorName = (typeof author.name === 'string' && author.name) || 'Unknown author';
+  const mention = /^\d+$/.test(String(author.discordId)) ? `<@${author.discordId}>\n` : '';
+  embed.addFields({ name: 'Author', value: `${mention}${authorName}`.slice(0, 1024) });
+
+  const facts = [];
+  if (typeof entry?.sizeBytes === 'number') facts.push(formatBytes(entry.sizeBytes));
+  if (typeof entry?.approvedAt === 'string' && entry.approvedAt) {
+    facts.push(`approved ${entry.approvedAt.slice(0, 10)}`);
+  }
+  embed.setFooter({ text: ['From the community catalog', ...facts].join(' · ') });
+
+  if (hasPreview) embed.setImage('attachment://preview.png');
+  return embed;
+}
 
 /**
  * The duplicate reply: the submitted plate's CONTENT is byte-identical to a
@@ -251,9 +359,107 @@ export async function startBot(config = loadConfig()) {
     console.log(`[bot] Watching intake channel ${config.publicChannelId}; review channel ${config.privateChannelId} (curator role ${config.allowedRoleId}).`);
   });
 
+  /** Resolves a message's member even when the payload is partial/missing. */
+  async function resolveMember(message) {
+    let member = message.member;
+    if (member === null || member.partial) {
+      member = await message.guild?.members.fetch(message.author.id).catch(() => null);
+    }
+    return member;
+  }
+
+  /**
+   * `!plate <ID>` — a curator asks the bot for a PUBLISHED plate; the bot
+   * downloads it from the catalog and serves it back: the .buildplate file
+   * as an attachment, everything known about the plate in an embed, the
+   * preview rendered INSIDE the embed (attachment://preview.png — same
+   * single-picture binding the review embeds use).
+   *
+   * @param {import('discord.js').Message} message the command message
+   * @param {string | null} id normalized community ID, or null (usage reply)
+   */
+  async function servePlateCommand(message, id) {
+    if (id === null) {
+      await message.reply(REPLY_PLATE_USAGE);
+      return;
+    }
+
+    // The same single role gate as the review buttons.
+    const member = await resolveMember(message);
+    if (!hasCuratorRole(member, config.allowedRoleId)) {
+      console.warn(
+        `[bot] Serve command refused for user ${message.author.id}: expected role ` +
+          `${config.allowedRoleId}, member roles [${memberRoleIds(member) || 'none'}].`
+      );
+      await message.reply(REPLY_SERVE_NO_ROLE);
+      return;
+    }
+
+    let entry;
+    try {
+      entry = await storage.findEntryById(id);
+    } catch (error) {
+      console.error('[bot] The catalog read for `!plate` failed:', error);
+      await message.reply(`Could not read the catalog (GitHub error). Try again in a moment.`);
+      return;
+    }
+    if (entry === null) {
+      await message.reply(buildNotFoundReply(id));
+      return;
+    }
+
+    // The plate file itself — the whole point of the command. A failed
+    // download is reported instead of silently serving half a reply.
+    let plateBuffer = null;
+    let plateStatus = 0;
+    try {
+      const response = await fetch(entry.file);
+      plateStatus = response.status;
+      if (response.ok) plateBuffer = Buffer.from(await response.arrayBuffer());
+    } catch (error) {
+      console.warn(`[bot] Could not download ${entry.file} (${error.message}).`);
+    }
+    if (plateBuffer === null) {
+      await message.reply(`Could not download ${id} from the catalog (HTTP ${plateStatus}). Try again in a moment.`);
+      return;
+    }
+
+    // The preview is optional: a plate without one just skips the image.
+    let previewBuffer = null;
+    if (typeof entry.thumbnail === 'string' && entry.thumbnail) {
+      try {
+        const response = await fetch(entry.thumbnail);
+        if (response.ok) previewBuffer = Buffer.from(await response.arrayBuffer());
+      } catch (error) {
+        console.warn(`[bot] Could not download ${entry.thumbnail} (${error.message}).`);
+      }
+    }
+
+    const files = [new AttachmentBuilder(plateBuffer).setName(`${id}.buildplate`)];
+    if (previewBuffer !== null) {
+      files.push(new AttachmentBuilder(previewBuffer).setName('preview.png'));
+    }
+    await message.reply({
+      embeds: [plateServeEmbed(entry, config.siteBase, previewBuffer !== null)],
+      files,
+    });
+  }
+
   client.on(Events.MessageCreate, async (message) => {
     try {
       if (message.author.bot) return;
+      if (message.channelId !== config.publicChannelId && message.channelId !== config.privateChannelId) return;
+
+      // `!plate <ID>` serves a published plate from the catalog — the one
+      // text command the bot has, gated to the curator role, usable in both
+      // channels it watches.
+      const command = parsePlateCommand(message.content);
+      if (command !== null) {
+        await servePlateCommand(message, command.id);
+        return;
+      }
+
+      // Everything else is intake — which lives only in the public channel.
       if (message.channelId !== config.publicChannelId) return;
 
       const attachment = findBuildplateAttachment(message);
@@ -261,10 +467,7 @@ export async function startBot(config = loadConfig()) {
 
       // Submissions are open to EVERYONE — no role gate. Only the review
       // buttons (approve/reject) are gated to the curator role.
-      let member = message.member;
-      if (member === null || member.partial) {
-        member = await message.guild?.members.fetch(message.author.id).catch(() => null);
-      }
+      const member = await resolveMember(message);
 
       if (attachment.size > config.maxFileBytes) {
         await message.reply(REPLY_TOO_BIG);

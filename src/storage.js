@@ -137,6 +137,26 @@ export function createStorage(config, deps = {}) {
   }
 
   /**
+   * Looks up ONE catalog entry by community ID — the command the site and
+   * Discord links use (`!plate <ID>`, community.html#<ID>). The ID may be in
+   * any display form; lookup normalizes (src/id.js), so `dly0bn`, `dly-0bn`
+   * and `DLY 0BN` all find `DLY-0BN`.
+   *
+   * @param {string} id community ID in any form
+   * @returns {Promise<object | null>} the catalog entry, or null
+   */
+  async function findEntryById(id) {
+    const normalized = normalizeId(id);
+    if (normalized === null) return null;
+    for (const plate of (await github.getIndex()).plates ?? []) {
+      if (plate !== null && typeof plate === 'object' && normalizeId(plate.id) === normalized) {
+        return plate;
+      }
+    }
+    return null;
+  }
+
+  /**
    * Looks for an EXISTING catalog entry whose CONTENT is identical to a
    * fresh submission (shared spec: identity is the plate's bytes — the
    * .buildplate file NAME never matters).
@@ -249,5 +269,5 @@ export function createStorage(config, deps = {}) {
     return { fileUrl: file, thumbnailUrl: thumbnail };
   }
 
-  return { repo, branch, listUsedIds, publish, findDuplicate };
+  return { repo, branch, listUsedIds, publish, findDuplicate, findEntryById };
 }
