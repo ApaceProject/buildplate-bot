@@ -42,6 +42,19 @@ import { MAX_FILE_BYTES } from './config.js';
 import { normalizeId } from './id.js';
 
 /**
+ * The API surface version, reported by /api/health so a stale deployment
+ * is visible at a glance (the site can refuse to half-work against an
+ * older bot). Bump on every breaking route/behavior change:
+ *
+ *   1 — the original API (login, fire/trophy, downloads, stats, profiles,
+ *       comments, web uploads through the curator review)
+ *   2 — the community platform: uploads publish DIRECTLY (reports are the
+ *       moderation), plate edits, admin surface; forum added then removed,
+ *       profile comments added
+ */
+export const API_VERSION = 2;
+
+/**
  * The project owner's Discord ID — the first and unremovable admin. Every
  * admin right on the site grows from this root (admins appoint admins).
  */
@@ -983,7 +996,7 @@ export function createApiServer({ webConfig, store, storage, clientId, hooks, de
       }
 
       if (req.method === 'GET' && url.pathname === '/api/health') {
-        sendJson(res, 200, { ok: true, login: loginEnabled, loginMissing }, corsOrigin(req));
+        sendJson(res, 200, { ok: true, apiVersion: API_VERSION, login: loginEnabled, loginMissing }, corsOrigin(req));
         return;
       }
 

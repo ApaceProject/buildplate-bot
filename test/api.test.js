@@ -115,13 +115,14 @@ test('the rate limiter lets max through inside the window, then blocks', () => {
   assert.equal(allow('b'), true); // other keys unaffected
 });
 
-test('health answers ok', async () => {
+test('health answers ok and names its API surface version', async () => {
   const ctx = await startServer();
   const response = await fetch(`${ctx.base}/api/health`);
   const payload = await json(response);
   assert.equal(response.status, 200);
   assert.equal(payload.ok, true);
   assert.equal(payload.login, true);
+  assert.equal(typeof payload.apiVersion, 'number');
   ctx.server.close();
 });
 
