@@ -637,3 +637,90 @@ test('trophy spam is throttled', async () => {
   assert.equal(last, 429); // the 61st tap inside a minute is refused
   ctx.server.close();
 });
+
+test('the author deletes their own plate; a stranger cannot', async () => {
+  const ctx = await startServer({
+    entry: {
+      id: 'DLY-0BN',
+      file: 'https://raw/x.buildplate',
+      author: { discordId: '123' },
+    },
+    hooks: {
+      removePlate: async (id) => removed.push(id),
+    },
+  });
+  const removed = [];
+  const author = tokenFor('123', 'Author');
+  const stranger = tokenFor('456', 'Stranger');
+
+  const denied = await fetch(`${ctx.base}/api/plates/DLY-0BN/delete`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${stranger}` },
+  });
+  assert.equal(denied.status, 403);
+
+  const ok = await fetch(`${ctx.base}/api/plates/DLY-0BN/delete`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${author}` },
+  });
+  assert.equal(ok.status, 200);
+  ctx.server.close();
+});
+
+test('comments die to their author or an admin, nobody else', async () => {
+  const ctx = await startServer({
+    entry: { id: 'DLY-0BN', file: 'https://raw/x.buildplate', author: { discordId: '999' } },
+  });
+  const author = tokenFor('123', 'Author');
+  const stranger = tokenFor('456', 'Stranger');
+  const adminToken = tokenFor(OWNER, 'Owner');
+
+  const posted = await fetch(`${ctx.base}/api/plates/DLY-0BN/comments`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${author}`, 'Content-Type': 'application/json', Origin: SITE },
+    body: JSON.stringify({ body: 'hello' }),
+  });
+  const comment = await json(posted);
+  const url = `${ctx.base}/api/plates/DLY-0BN/comments/${comment.id}`;
+
+  const strangerDelete = await fetch(url, { method: 'DELETE', headers: { Authorization: `Bearer ${stranger}` } });
+  assert.equal(strangerDelete.status, 403);
+
+  const authorDelete = await fetch(url, { method: 'DELETE', headers: { Authorization: `Bearer ${author}` } });
+  assert.equal(authorDelete.status, 200);
+
+  // Admin removes someone else's comment.
+  const second = await json(
+    await fetch(`${ctx.base}/api/plates/DLY-0BN/comments`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${stranger}`, 'Content-Type': 'application/json', Origin: SITE },
+      body: JSON.stringify({ body: 'again' }),
+    })
+  );
+  const adminDelete = await fetch(`${ctx.base}/api/plates/DLY-0BN/comments/${second.id}`, {
+    method: 'DELETE',
+    headers: { Authorization: `Bearer ${adminToken}` },
+  });
+  assert.equal(adminDelete.status, 200);
+  ctx.server.close();
+});
+
+test('profile comments die to an admin the same way', async () => {
+  const ctx = await startServer();
+  const author = tokenFor('123', 'Kot');
+  const adminToken = tokenFor(OWNER, 'Owner');
+  const posted = await fetch(`${ctx.base}/api/profile/779242486186246155/comments`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${author}`, 'Content-Type': 'application/json', Origin: SITE },
+    body: JSON.stringify({ body: 'guestbook entry' }),
+  });
+  const comment = await json(posted);
+  const del = await fetch(`${ctx.base}/api/profile/779242486186246155/comments/${comment.id}`, {
+    method: 'DELETE',
+    headers: { Authorization: `Bearer ${adminToken}` },
+  });
+  assert.equal(del.status, 200);
+  const after = await json(await fetch(`${ctx.base}/api/profile/779242486186246155/comments`));
+  assert.equal(after.comments.length, 0);
+  ctx.server.close();
+});

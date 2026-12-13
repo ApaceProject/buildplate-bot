@@ -795,7 +795,7 @@ export async function startBot(config = loadConfig()) {
           editPlate: (id, patch, actor) => storage.editMetadata(id, patch),
           replacePlateFile: async (id, buffer, actor) => {
             const validation = await validatePlate(buffer, {
-              fileName: `${actor.id}.buildplate`,
+              fileName: `${actor.name}.buildplate`,
               maxBytes: config.maxFileBytes,
             });
             if (!validation.ok) {
@@ -1176,8 +1176,11 @@ export async function startBot(config = loadConfig()) {
    *   {status: 'channel-error'}
    */
   async function submitForReview(buffer, author, source = 'discord') {
+    // The fileName is validatePlate's NAME fallback for plates whose
+    // metadata carries none — the author's display name reads infinitely
+    // better than the old raw Discord id (which then overflowed cards).
     const validation = await validatePlate(buffer, {
-      fileName: `${author.discordId}.buildplate`,
+      fileName: `${author.name}.buildplate`,
       maxBytes: config.maxFileBytes,
     });
     if (!validation.ok) {
@@ -1260,8 +1263,11 @@ export async function startBot(config = loadConfig()) {
    * prevention as the Discord flow; no review post, no pending entry.
    */
   async function publishDirect(buffer, author) {
+    // Same name fallback as the Discord intake — the display name, never
+    // the raw Discord id (a metadata-less plate would otherwise publish
+    // titled "779242486186246155").
     const validation = await validatePlate(buffer, {
-      fileName: `${author.discordId}.buildplate`,
+      fileName: `${author.name}.buildplate`,
       maxBytes: config.maxFileBytes,
     });
     if (!validation.ok) {

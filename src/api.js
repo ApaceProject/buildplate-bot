@@ -422,6 +422,10 @@ export function createApiServer({ webConfig, store, storage, clientId, hooks, de
       return;
     }
 
+    if (action === 'delete' && req.method === 'POST') {
+      await handlePlateDelete(req, res, plateId);
+      return;
+    }
     if (action === 'report' && req.method === 'POST') {
       await handleReport(req, res, plateId);
       return;
@@ -437,6 +441,28 @@ export function createApiServer({ webConfig, store, storage, clientId, hooks, de
     if (action === 'comments') {
       if (req.method === 'GET') {
         sendJson(res, 200, { comments: store.listComments(plateId) }, origin);
+        return;
+      }
+      // DELETE /api/plates/<ID>/comments/<commentId> — admin or the
+      // comment's author hides the comment.
+      if (req.method === 'DELETE' && segments.length === 5 && /^\d+$/.test(segments[4])) {
+        const account = accountOf(req);
+        if (account === null) {
+          sendJson(res, 401, { error: 'Sign in first.' }, origin);
+          return;
+        }
+        const comment = store.getComment(Number(segments[4]));
+        const isAdmin = account.user.role === 'admin' || account.identity.id === OWNER_DISCORD_ID;
+        if (comment === null || (comment.plateId !== plateId && comment.plateId !== normalizeId(plateId))) {
+          sendJson(res, 404, { error: 'No such comment.' }, origin);
+          return;
+        }
+        if (!isAdmin && comment.discordId !== account.identity.id) {
+          sendJson(res, 403, { error: 'Only the author or an admin may delete this comment.' }, origin);
+          return;
+        }
+        store.deleteComment(comment.id);
+        sendJson(res, 200, { status: 'deleted' }, origin);
         return;
       }
       if (req.method === 'POST') {
@@ -500,6 +526,28 @@ export function createApiServer({ webConfig, store, storage, clientId, hooks, de
       const targetId = segments[2];
       if (req.method === 'GET') {
         sendJson(res, 200, { comments: store.listProfileComments(targetId) }, origin);
+        return;
+      }
+      // DELETE /api/profile/<id>/comments/<commentId> — admin or the
+      // comment's author.
+      if (req.method === 'DELETE' && segments.length === 5 && /^\d+$/.test(segments[4])) {
+        const account = accountOf(req);
+        if (account === null) {
+          sendJson(res, 401, { error: 'Sign in first.' }, origin);
+          return;
+        }
+        const comment = store.getProfileComment(Number(segments[4]));
+        const isAdmin = account.user.role === 'admin' || account.identity.id === OWNER_DISCORD_ID;
+        if (comment === null || comment.targetId !== targetId) {
+          sendJson(res, 404, { error: 'No such comment.' }, origin);
+          return;
+        }
+        if (!isAdmin && comment.discordId !== account.identity.id) {
+          sendJson(res, 403, { error: 'Only the author or an admin may delete this comment.' }, origin);
+          return;
+        }
+        store.deleteProfileComment(comment.id);
+        sendJson(res, 200, { status: 'deleted' }, origin);
         return;
       }
       if (req.method === 'POST') {
@@ -710,6 +758,41 @@ export function createApiServer({ webConfig, store, storage, clientId, hooks, de
       console.warn(`[api] The report post to the review channel failed (${error.message}).`);
     }
     sendJson(res, 201, { status: 'reported' }, origin);
+  }
+
+  /**
+   * POST /api/plates/<ID>/delete — the author (or an admin) removes the
+   * plate from the catalog outright: file, thumbnail and index entry.
+   */
+  async function handlePlateDelete(req, res, plateId) {
+    const origin = corsOrigin(req);
+    const account = accountOf(req);
+    if (account === null) {
+      sendJson(res, 401, { error: 'Sign in first.' }, origin);
+      return;
+    }
+    let entry = null;
+    try {
+      entry = await storage.findEntryById(plateId);
+    } catch {
+      entry = null;
+    }
+    if (entry === null) {
+      sendJson(res, 404, { error: 'No such buildplate.' }, origin);
+      return;
+    }
+    if (!(await canEditPlate(entry, account))) {
+      sendJson(res, 403, { error: 'Only the author or an admin may delete this buildplate.' }, origin);
+      return;
+    }
+    try {
+      await hooks.removePlate(plateId);
+    } catch (error) {
+      console.error(`[api] The buildplate deletion failed: ${error.message}`);
+      sendJson(res, 500, { error: 'The deletion failed — try again.' }, origin);
+      return;
+    }
+    sendJson(res, 200, { status: 'deleted' }, origin);
   }
 
   /**
