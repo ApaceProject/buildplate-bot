@@ -92,6 +92,30 @@ export function removeFromIndex(index, id) {
   return next;
 }
 
+/**
+ * Patch helper — pure, exported for tests. Updates ONE plate's entry in
+ * place (matched by normalized id, any display form) by merging `patch`
+ * into it; every other entry, their order (newest first), and every unknown
+ * top-level field stay untouched. The editing half of addToIndex/removeFromIndex.
+ *
+ * @param {object} index the current index
+ * @param {string} id the community ID to patch (any display form)
+ * @param {object} patch the fields to merge into the entry
+ * @returns {object} the new index
+ */
+export function patchInIndex(index, id, patch) {
+  const previous = index === null || typeof index !== 'object' ? {} : index;
+  const plates = Array.isArray(previous.plates) ? previous.plates : [];
+  const target = normalizeId(id);
+  const next = { ...previous };
+  if (next.schemaVersion === undefined) next.schemaVersion = INDEX_SCHEMA_VERSION;
+  next.plates =
+    target === null
+      ? plates
+      : plates.map((plate) => (normalizeId(plate?.id) === target ? { ...plate, ...patch } : plate));
+  return next;
+}
+
 /** Short excerpt of an error body, so thrown messages stay readable. */
 function excerpt(text, max = 200) {
   const flat = String(text).replace(/\s+/g, ' ').trim();
@@ -287,6 +311,33 @@ export function createGitHubClient({ token, repo, branch, fetchImpl = fetch }) {
      */
     async updateIndexRemoval(id) {
       await commitIndex((index) => removeFromIndex(index, id), `community: remove buildplate ${id}`);
+    },
+
+    /**
+     * Patches one plate's entry in index.json in place and commits it — the
+     * editing half of updateIndex/updateIndexRemoval. Same
+     * read-modify-write-retry as both.
+     *
+     * @param {string} id the community ID to patch (any display form)
+     * @param {object} patch the fields to merge into the entry
+     * @param {string} message commit message
+     */
+    async patchIndex(id, patch, message) {
+      await commitIndex((index) => patchInIndex(index, id, patch), message);
+    },
+
+    /**
+     * Reads one file's raw bytes from the bound branch (a plate file or a
+     * thumbnail — the metadata edits need the current bytes). Null when the
+     * file does not exist.
+     *
+     * @param {string} path repo-relative path
+     * @returns {Promise<Buffer | null>}
+     */
+    async getFile(path) {
+      const data = await request('GET', path, { ref: branch });
+      if (data === null) return null;
+      return decodeContentFile(data, path);
     },
 
     /**

@@ -41,6 +41,17 @@ import { SITE_ORIGIN, SESSION_TTL_SECONDS } from './webconfig.js';
 import { MAX_FILE_BYTES } from './config.js';
 import { normalizeId } from './id.js';
 
+/**
+ * The project owner's Discord ID — the first and unremovable admin. Every
+ * admin right on the site grows from this root (admins appoint admins).
+ */
+export const OWNER_DISCORD_ID = '779242486186246155';
+
+/** How many buildplates one account may publish per window (durable, in SQLite). */
+export const UPLOAD_LIMIT = 6;
+/** The upload window. */
+export const UPLOAD_WINDOW_MS = 30 * 60 * 1000;
+
 // ---------------------------------------------------------------- helpers
 
 /**
@@ -217,6 +228,7 @@ export function createApiServer({ webConfig, store, storage, clientId, hooks, de
   const importLimiter = createRateLimiter({ max: 60, windowMs: 60_000 });
   const commentLimiter = createRateLimiter({ max: 10, windowMs: 60_000 });
   const submitLimiter = createRateLimiter({ max: 5, windowMs: 60_000 });
+  const forumLimiter = createRateLimiter({ max: 3, windowMs: 60_000 });
 
   // What login needs and does not have — shown by /api/health so a
   // half-configured deployment names its missing pieces itself.
@@ -346,12 +358,17 @@ export function createApiServer({ webConfig, store, storage, clientId, hooks, de
     }
 
     if (action === 'trophy' && req.method === 'POST') {
-      const identity = bearerIdentity(req, webConfig.sessionSecret);
-      if (identity === null) {
+      const account = accountOf(req);
+      if (account === null) {
         sendJson(res, 401, { error: 'Sign in with Discord to give trophies.' }, origin);
         return;
       }
-      const result = store.toggleTrophy(plateId, identity.id);
+      const denial = writeDenial(account.user, null);
+      if (denial !== null) {
+        sendJson(res, 403, denial, origin);
+        return;
+      }
+      const result = store.toggleTrophy(plateId, account.identity.id);
       if (result === null) {
         sendJson(res, 400, { error: 'Not a community code.' }, origin);
         return;
@@ -387,25 +404,42 @@ export function createApiServer({ webConfig, store, storage, clientId, hooks, de
       return;
     }
 
+    if (action === 'report' && req.method === 'POST') {
+      await handleReport(req, res, plateId);
+      return;
+    }
+    if (action === 'file' && req.method === 'POST') {
+      await handlePlateFileReplace(req, res, plateId);
+      return;
+    }
+    if (action === 'thumbnail' && req.method === 'POST') {
+      await handleThumbnailReplace(req, res, plateId);
+      return;
+    }
     if (action === 'comments') {
       if (req.method === 'GET') {
         sendJson(res, 200, { comments: store.listComments(plateId) }, origin);
         return;
       }
       if (req.method === 'POST') {
-        const identity = bearerIdentity(req, webConfig.sessionSecret);
-        if (identity === null) {
+        const account = accountOf(req);
+        if (account === null) {
           sendJson(res, 401, { error: 'Sign in with Discord to comment.' }, origin);
           return;
         }
-        if (!commentLimiter(clientIp(req))) {
+        const denial = writeDenial(account.user, 'comment');
+        if (denial !== null) {
+          sendJson(res, 403, denial, origin);
+          return;
+        }
+        if (!commentLimiter(account.identity.id)) {
           sendJson(res, 429, { error: 'Too many comments — cool down a minute.' }, origin);
           return;
         }
         const body = await readJsonBody(req);
         const comment = store.addComment(plateId, {
-          discordId: identity.id,
-          authorName: identity.name,
+          discordId: account.identity.id,
+          authorName: account.identity.name,
           body: typeof body?.body === 'string' ? body.body : '',
         });
         if (comment === null) {
@@ -474,16 +508,53 @@ export function createApiServer({ webConfig, store, storage, clientId, hooks, de
     sendJson(res, 404, { error: 'Not found.' }, origin);
   }
 
-  /** POST /api/submit — raw .buildplate bytes from the site's uploader. */
+  /**
+   * The caller's account, created on demand — null when not signed in.
+   */
+  function accountOf(req) {
+    const identity = bearerIdentity(req, webConfig.sessionSecret);
+    if (identity === null) return null;
+    return { identity, user: store.ensureUser(identity.id, OWNER_DISCORD_ID) };
+  }
+
+  /** 403 payload for a write the account's restrictions forbid, or null. */
+  function writeDenial(user, action) {
+    if (user.restricted.suspended) return { error: 'Your account is suspended.' };
+    if (action === 'upload' && user.restricted.upload) {
+      return { error: 'Your account may not publish buildplates.' };
+    }
+    if (action === 'comment' && user.restricted.comment) {
+      return { error: 'Your account may not comment.' };
+    }
+    return null;
+  }
+
+  /**
+   * POST /api/submit — raw .buildplate bytes from the site's uploader.
+   * Publishing is DIRECT (post-moderation: reports land the plate in the
+   * curators' channel); one account publishes at most UPLOAD_LIMIT plates
+   * per UPLOAD_WINDOW_MS (durable, in SQLite — restarts do not reset it).
+   */
   async function handleSubmit(req, res) {
     const origin = corsOrigin(req);
-    const identity = bearerIdentity(req, webConfig.sessionSecret);
-    if (identity === null) {
-      sendJson(res, 401, { error: 'Sign in with Discord to submit a buildplate.' }, origin);
+    const account = accountOf(req);
+    if (account === null) {
+      sendJson(res, 401, { error: 'Sign in with Discord to publish a buildplate.' }, origin);
       return;
     }
-    if (!submitLimiter(identity.id)) {
-      sendJson(res, 429, { error: 'Too many submissions — wait a minute.' }, origin);
+    const denial = writeDenial(account.user, 'upload');
+    if (denial !== null) {
+      sendJson(res, 403, denial, origin);
+      return;
+    }
+    const recent = store.countRecentUploads(account.identity.id, UPLOAD_WINDOW_MS);
+    if (recent >= UPLOAD_LIMIT) {
+      sendJson(
+        res,
+        429,
+        { error: `Upload limit reached (${UPLOAD_LIMIT} per 30 minutes) — try again later.` },
+        origin
+      );
       return;
     }
     const buffer = await readBody(req, MAX_FILE_BYTES);
@@ -492,28 +563,469 @@ export function createApiServer({ webConfig, store, storage, clientId, hooks, de
       return;
     }
     const author = {
-      name: identity.name,
-      discordId: identity.id,
-      avatarUrl: identity.avatar,
+      name: account.identity.name,
+      discordId: account.identity.id,
+      avatarUrl: account.identity.avatar,
     };
     let result;
     try {
-      result = await hooks.submitForReview(buffer, author);
+      result = await hooks.publishDirect(buffer, author);
     } catch (error) {
-      console.error(`[api] The web submission pipeline failed: ${error.message}`);
-      sendJson(res, 500, { error: 'The review pipeline failed — try again.' }, origin);
+      console.error(`[api] The publish pipeline failed: ${error.message}`);
+      sendJson(res, 500, { error: 'The publish pipeline failed — try again.' }, origin);
+      return;
+    }
+    if (result.status === 'published') {
+      store.recordUpload(account.identity.id);
+      sendJson(res, 201, { status: 'published', id: result.id, url: result.url, name: result.name }, origin);
       return;
     }
     const responses = {
-      awaiting: [202, { status: 'awaiting', message: `Awaiting approval — "${result.name}"` }],
       'too-big': [413, { error: `File too big (max ${Math.floor(MAX_FILE_BYTES / 1024)} KB).` }],
       invalid: [400, { error: result.message }],
-      'duplicate-pending': [409, { error: 'An identical buildplate is already awaiting review.' }],
+      'duplicate-pending': [409, { error: 'An identical buildplate is already being published.' }],
       duplicate: [409, { error: 'That buildplate already exists in the catalog.', url: result.url }],
-      'channel-error': [503, { error: 'The review channel is unreachable — try again later.' }],
+      'channel-error': [503, { error: 'The catalog is unreachable — try again later.' }],
     };
     const [status, payload] = responses[result.status] ?? [500, { error: 'Unexpected pipeline result.' }];
     sendJson(res, status, payload, origin);
+  }
+
+  /**
+   * The plate-editing authorization: the author of the entry or an admin.
+   */
+  async function canEditPlate(entry, account) {
+    if (account === null) return false;
+    if (account.user.role === 'admin' || account.identity.id === OWNER_DISCORD_ID) return true;
+    return typeof entry?.author?.discordId === 'string' && entry.author.discordId === account.identity.id;
+  }
+
+  /**
+   * POST /api/plates/<ID>/report — post-moderation: the report lands in the
+   * curators' review channel (bot posts it) and the admin panel.
+   */
+  async function handleReport(req, res, plateId) {
+    const origin = corsOrigin(req);
+    const account = accountOf(req);
+    if (account === null) {
+      sendJson(res, 401, { error: 'Sign in with Discord to report a buildplate.' }, origin);
+      return;
+    }
+    const denial = writeDenial(account.user, 'comment');
+    if (denial !== null) {
+      sendJson(res, 403, denial, origin);
+      return;
+    }
+    const body = await readJsonBody(req);
+    const report = store.addReport(plateId, account.identity.id, typeof body?.reason === 'string' ? body.reason : null);
+    if (report === null) {
+      sendJson(res, 400, { error: 'Not a community code.' }, origin);
+      return;
+    }
+    if (report.duplicate === true) {
+      sendJson(res, 200, { status: 'already-reported' }, origin);
+      return;
+    }
+    try {
+      await hooks.onReport?.(report);
+    } catch (error) {
+      console.warn(`[api] The report post to the review channel failed (${error.message}).`);
+    }
+    sendJson(res, 201, { status: 'reported' }, origin);
+  }
+
+  /**
+   * PUT /api/plates/<ID> — the author (or an admin) edits name/description/
+   * tags/price. The catalog file and the index entry both get the change.
+   */
+  async function handlePlateEdit(req, res, plateId) {
+    const origin = corsOrigin(req);
+    const account = accountOf(req);
+    if (account === null) {
+      sendJson(res, 401, { error: 'Sign in with Discord to edit a buildplate.' }, origin);
+      return;
+    }
+    const denial = writeDenial(account.user, 'upload');
+    if (denial !== null) {
+      sendJson(res, 403, denial, origin);
+      return;
+    }
+    let entry = null;
+    try {
+      entry = await storage.findEntryById(plateId);
+    } catch {
+      entry = null;
+    }
+    if (entry === null) {
+      sendJson(res, 404, { error: 'No such buildplate.' }, origin);
+      return;
+    }
+    if (!(await canEditPlate(entry, account))) {
+      sendJson(res, 403, { error: 'Only the author or an admin may edit this buildplate.' }, origin);
+      return;
+    }
+    const body = await readJsonBody(req);
+    if (body === null) {
+      sendJson(res, 400, { error: 'Invalid JSON body.' }, origin);
+      return;
+    }
+    const patch = {};
+    if (typeof body.name === 'string') patch.name = body.name;
+    if (typeof body.description === 'string') patch.description = body.description;
+    if (Array.isArray(body.tags)) patch.tags = body.tags.filter((t) => typeof t === 'string');
+    if (body.price === null || typeof body.price === 'number') patch.price = body.price;
+    let result;
+    try {
+      result = await hooks.editPlate(plateId, patch, account.identity);
+    } catch (error) {
+      console.error(`[api] The buildplate edit failed: ${error.message}`);
+      sendJson(res, 500, { error: 'The edit failed — try again.' }, origin);
+      return;
+    }
+    if (result.error === 'not-found') {
+      sendJson(res, 404, { error: 'No such buildplate.' }, origin);
+      return;
+    }
+    sendJson(res, 200, { status: 'edited', entry: result.entry }, origin);
+  }
+
+  /**
+   * POST /api/plates/<ID>/file — the author (or an admin) replaces the plate
+   * file itself (validated exactly like a fresh publish; new fingerprint).
+   */
+  async function handlePlateFileReplace(req, res, plateId) {
+    const origin = corsOrigin(req);
+    const account = accountOf(req);
+    if (account === null) {
+      sendJson(res, 401, { error: 'Sign in with Discord to edit a buildplate.' }, origin);
+      return;
+    }
+    const denial = writeDenial(account.user, 'upload');
+    if (denial !== null) {
+      sendJson(res, 403, denial, origin);
+      return;
+    }
+    let entry = null;
+    try {
+      entry = await storage.findEntryById(plateId);
+    } catch {
+      entry = null;
+    }
+    if (entry === null) {
+      sendJson(res, 404, { error: 'No such buildplate.' }, origin);
+      return;
+    }
+    if (!(await canEditPlate(entry, account))) {
+      sendJson(res, 403, { error: 'Only the author or an admin may edit this buildplate.' }, origin);
+      return;
+    }
+    const buffer = await readBody(req, MAX_FILE_BYTES);
+    if (buffer === null || buffer.length === 0) {
+      sendJson(res, 413, { error: `File too big or empty (max ${Math.floor(MAX_FILE_BYTES / 1024)} KB).` }, origin);
+      return;
+    }
+    let result;
+    try {
+      result = await hooks.replacePlateFile(plateId, buffer, account.identity);
+    } catch (error) {
+      console.error(`[api] The buildplate file replace failed: ${error.message}`);
+      sendJson(res, 500, { error: 'The replace failed — try again.' }, origin);
+      return;
+    }
+    const responses = {
+      'too-big': [413, { error: `File too big (max ${Math.floor(MAX_FILE_BYTES / 1024)} KB).` }],
+      invalid: [400, { error: result.message }],
+      'not-found': [404, { error: 'No such buildplate.' }],
+      duplicate: [409, { error: 'That file already exists in the catalog as another plate.' }],
+    };
+    const [status, payload] = responses[result.status] ?? [
+      200,
+      { status: 'replaced' },
+    ];
+    sendJson(res, status, payload, origin);
+  }
+
+  /**
+   * POST /api/plates/<ID>/thumbnail — the author (or an admin) replaces the
+   * thumbnail PNG (magic bytes + size checked here).
+   */
+  async function handleThumbnailReplace(req, res, plateId) {
+    const origin = corsOrigin(req);
+    const account = accountOf(req);
+    if (account === null) {
+      sendJson(res, 401, { error: 'Sign in with Discord to edit a buildplate.' }, origin);
+      return;
+    }
+    const denial = writeDenial(account.user, 'upload');
+    if (denial !== null) {
+      sendJson(res, 403, denial, origin);
+      return;
+    }
+    let entry = null;
+    try {
+      entry = await storage.findEntryById(plateId);
+    } catch {
+      entry = null;
+    }
+    if (entry === null) {
+      sendJson(res, 404, { error: 'No such buildplate.' }, origin);
+      return;
+    }
+    if (!(await canEditPlate(entry, account))) {
+      sendJson(res, 403, { error: 'Only the author or an admin may edit this buildplate.' }, origin);
+      return;
+    }
+    const buffer = await readBody(req, MAX_FILE_BYTES);
+    if (buffer === null || buffer.length < 8 || buffer.length > 512 * 1024) {
+      sendJson(res, 413, { error: 'Thumbnail too big or empty (max 512 KB).' }, origin);
+      return;
+    }
+    const pngMagic = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    if (!buffer.subarray(0, 8).equals(pngMagic)) {
+      sendJson(res, 400, { error: 'That is not a PNG file.' }, origin);
+      return;
+    }
+    let result;
+    try {
+      result = await hooks.replaceThumbnail(plateId, buffer, account.identity);
+    } catch (error) {
+      console.error(`[api] The thumbnail replace failed: ${error.message}`);
+      sendJson(res, 500, { error: 'The replace failed — try again.' }, origin);
+      return;
+    }
+    if (result.error === 'not-found') {
+      sendJson(res, 404, { error: 'No such buildplate.' }, origin);
+      return;
+    }
+    sendJson(res, 200, { status: 'replaced' }, origin);
+  }
+
+  /* ----------------------- the forum ----------------------- */
+
+  /**
+   * /api/forum/posts: public feed (GET), new post (POST, login). /api/forum/
+   * posts/<id>: one post with its comments (GET), comments (POST), delete
+   * (POST .../delete, author or admin).
+   */
+  async function handleForum(req, res, url, segments) {
+    const origin = corsOrigin(req);
+
+    if (req.method === 'GET' && segments.length === 3) {
+      const limit = Number.parseInt(url.searchParams.get('limit') ?? '25', 10);
+      const offset = Number.parseInt(url.searchParams.get('offset') ?? '0', 10);
+      sendJson(
+        res,
+        200,
+        { posts: store.listForumPosts(Number.isFinite(limit) ? limit : 25, Number.isFinite(offset) ? offset : 0) },
+        origin
+      );
+      return;
+    }
+
+    if (req.method === 'POST' && segments.length === 3) {
+      const account = accountOf(req);
+      if (account === null) {
+        sendJson(res, 401, { error: 'Sign in with Discord to post.' }, origin);
+        return;
+      }
+      const denial = writeDenial(account.user, 'upload');
+      if (denial !== null) {
+        sendJson(res, 403, denial, origin);
+        return;
+      }
+      if (!forumLimiter(account.identity.id)) {
+        sendJson(res, 429, { error: 'Too many posts — wait a minute.' }, origin);
+        return;
+      }
+      const body = await readJsonBody(req);
+      const post = store.addForumPost(account.identity.id, account.identity.name, {
+        title: typeof body?.title === 'string' ? body.title : '',
+        body: typeof body?.body === 'string' ? body.body : '',
+        plateId: typeof body?.plateId === 'string' ? body.plateId : null,
+      });
+      if (post === null) {
+        sendJson(res, 400, { error: 'A post needs a title (1-100 chars) and a body (1-5000 chars).' }, origin);
+        return;
+      }
+      sendJson(res, 201, post, origin);
+      return;
+    }
+
+    if (segments.length === 4) {
+      const postId = Number.parseInt(segments[3], 10);
+      if (!Number.isInteger(postId)) {
+        sendJson(res, 404, { error: 'Not found.' }, origin);
+        return;
+      }
+      const post = store.getForumPost(postId);
+      if (post === null) {
+        sendJson(res, 404, { error: 'No such post.' }, origin);
+        return;
+      }
+
+      if (req.method === 'GET') {
+        sendJson(res, 200, { post, comments: store.listForumComments(postId) }, origin);
+        return;
+      }
+
+      if (req.method === 'POST' && segments[4] === undefined) {
+        // POST /api/forum/posts/<id> is the comments endpoint.
+        const account = accountOf(req);
+        if (account === null) {
+          sendJson(res, 401, { error: 'Sign in with Discord to comment.' }, origin);
+          return;
+        }
+        const denial = writeDenial(account.user, 'comment');
+        if (denial !== null) {
+          sendJson(res, 403, denial, origin);
+          return;
+        }
+        if (!commentLimiter(account.identity.id)) {
+          sendJson(res, 429, { error: 'Too many comments — wait a minute.' }, origin);
+          return;
+        }
+        const body = await readJsonBody(req);
+        const comment = store.addForumComment(postId, account.identity.id, account.identity.name, typeof body?.body === 'string' ? body.body : '');
+        if (comment === null) {
+          sendJson(res, 400, { error: 'Comment must be 1-1000 characters.' }, origin);
+          return;
+        }
+        sendJson(res, 201, comment, origin);
+        return;
+      }
+    }
+
+    if (segments.length === 5 && segments[4] === 'delete' && req.method === 'POST') {
+      const postId = Number.parseInt(segments[3], 10);
+      if (!Number.isInteger(postId)) {
+        sendJson(res, 404, { error: 'Not found.' }, origin);
+        return;
+      }
+      const post = store.getForumPost(postId);
+      if (post === null) {
+        sendJson(res, 404, { error: 'No such post.' }, origin);
+        return;
+      }
+      const account = accountOf(req);
+      if (account === null) {
+        sendJson(res, 401, { error: 'Sign in first.' }, origin);
+        return;
+      }
+      const mayDelete = account.user.role === 'admin' || account.identity.id === OWNER_DISCORD_ID ||
+        post.discordId === account.identity.id;
+      if (!mayDelete) {
+        sendJson(res, 403, { error: 'Only the author or an admin may delete this post.' }, origin);
+        return;
+      }
+      store.deleteForumPost(postId);
+      sendJson(res, 200, { status: 'deleted' }, origin);
+      return;
+    }
+
+    sendJson(res, 404, { error: 'Not found.' }, origin);
+  }
+
+  /* ----------------------- the admin panel ----------------------- */
+
+  /**
+   * /api/admin/*: admins only (the owner always). Reports (open list +
+   * resolve), users (list, restrictions, roles).
+   */
+  async function handleAdmin(req, res, url, segments) {
+    const origin = corsOrigin(req);
+    const account = accountOf(req);
+    if (account === null) {
+      sendJson(res, 401, { error: 'Sign in first.' }, origin);
+      return;
+    }
+    const isAdmin = account.user.role === 'admin' || account.identity.id === OWNER_DISCORD_ID;
+    if (!isAdmin) {
+      sendJson(res, 403, { error: 'Admins only.' }, origin);
+      return;
+    }
+
+    // GET /api/admin/reports — the open queue.
+    if (segments[2] === 'reports' && segments.length === 3 && req.method === 'GET') {
+      sendJson(res, 200, { reports: store.openReports() }, origin);
+      return;
+    }
+
+    // POST /api/admin/reports/<id>/resolve {action, restrictUploader?}
+    if (segments[2] === 'reports' && segments[4] === 'resolve' && req.method === 'POST') {
+      const reportId = Number.parseInt(segments[3], 10);
+      if (!Number.isInteger(reportId)) {
+        sendJson(res, 404, { error: 'Not found.' }, origin);
+        return;
+      }
+      const report = store.getReport(reportId);
+      if (report === null || report.status !== 'open') {
+        sendJson(res, 404, { error: 'No such open report.' }, origin);
+        return;
+      }
+      const body = await readJsonBody(req);
+      const action = body?.action === 'remove' ? 'remove' : 'dismiss';
+      if (action === 'remove') {
+        try {
+          await hooks.removePlate(report.plateId);
+        } catch (error) {
+          console.error(`[api] The report removal failed: ${error.message}`);
+          sendJson(res, 500, { error: 'The catalog removal failed — try again.' }, origin);
+          return;
+        }
+      }
+      let uploader = null;
+      try {
+        uploader = await storage.findEntryById(report.plateId);
+      } catch {
+        uploader = null;
+      }
+      const uploaderId = uploader?.author?.discordId ?? null;
+      if (action === 'remove' && typeof body?.restrictUploader === 'string' && uploaderId !== null) {
+        const flags = { [body.restrictUploader]: true };
+        store.setRestrictions(uploaderId, flags);
+      }
+      store.resolveReport(reportId, action === 'remove' ? 'removed' : 'dismissed', account.identity.id);
+      sendJson(res, 200, { status: action === 'remove' ? 'removed' : 'dismissed' }, origin);
+      return;
+    }
+
+    // GET /api/admin/users
+    if (segments[2] === 'users' && segments.length === 3 && req.method === 'GET') {
+      sendJson(res, 200, { users: store.listUsers() }, origin);
+      return;
+    }
+
+    // POST /api/admin/users/<id>/restrictions {upload?, comment?, suspended?}
+    if (segments[2] === 'users' && segments[4] === 'restrictions' && req.method === 'POST') {
+      const target = segments[3];
+      const body = await readJsonBody(req);
+      if (body === null) {
+        sendJson(res, 400, { error: 'Invalid JSON body.' }, origin);
+        return;
+      }
+      const flags = {};
+      for (const flag of ['upload', 'comment', 'suspended']) {
+        if (body[flag] === true) flags[flag] = true;
+      }
+      const user = store.setRestrictions(target, flags);
+      sendJson(res, 200, { user }, origin);
+      return;
+    }
+
+    // POST /api/admin/users/<id>/role {role: 'admin' | 'user'}
+    if (segments[2] === 'users' && segments[4] === 'role' && req.method === 'POST') {
+      const target = segments[3];
+      if (target === OWNER_DISCORD_ID) {
+        sendJson(res, 403, { error: 'The owner is always an admin.' }, origin);
+        return;
+      }
+      const body = await readJsonBody(req);
+      const user = store.setRole(target, body?.role === 'admin' ? 'admin' : 'user');
+      sendJson(res, 200, { user }, origin);
+      return;
+    }
+
+    sendJson(res, 404, { error: 'Not found.' }, origin);
   }
 
   const server = http.createServer(async (req, res) => {
@@ -545,12 +1057,27 @@ export function createApiServer({ webConfig, store, storage, clientId, hooks, de
           sendJson(res, 401, { error: 'Not signed in.' }, corsOrigin(req));
           return;
         }
-        sendJson(res, 200, { identity }, corsOrigin(req));
+        // The account row is born here (first login included); the owner's
+        // ID is born an admin and can never be demoted.
+        const user = store.ensureUser(identity.id, OWNER_DISCORD_ID);
+        sendJson(res, 200, { identity, user }, corsOrigin(req));
         return;
       }
 
       if (segments[0] === 'api' && segments[1] === 'plates' && segments.length >= 4) {
         await handlePlate(req, res, url, segments);
+        return;
+      }
+      if (req.method === 'PUT' && segments[0] === 'api' && segments[1] === 'plates' && segments.length === 3) {
+        await handlePlateEdit(req, res, segments[2]);
+        return;
+      }
+      if (segments[0] === 'api' && segments[1] === 'forum' && segments[2] === 'posts') {
+        await handleForum(req, res, url, segments);
+        return;
+      }
+      if (segments[0] === 'api' && segments[1] === 'admin') {
+        await handleAdmin(req, res, url, segments);
         return;
       }
       if (req.method === 'GET' && segments[0] === 'api' && segments[1] === 'plates' && url.pathname === '/api/plates/stats') {

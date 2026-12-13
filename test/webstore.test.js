@@ -120,3 +120,75 @@ test('an unwritable database path falls back to :memory: instead of dying', () =
   assert.equal(result.fired, true);
   assert.equal(result.count, 1);
 });
+
+// ------------------------- accounts & moderation -------------------------
+
+const OWNER = '779242486186246155';
+
+test('users are born on first sight; the owner is born an admin', () => {
+  const store = freshStore();
+  const owner = store.ensureUser(OWNER, OWNER);
+  assert.equal(owner.role, 'admin');
+  const plain = store.ensureUser('123', OWNER);
+  assert.equal(plain.role, 'user');
+  assert.deepEqual(plain.restricted, {});
+  assert.equal(store.getUser('123').discordId, '123');
+  assert.equal(store.getUser('nobody'), null);
+});
+
+test('roles and restrictions round-trip', () => {
+  const store = freshStore();
+  store.ensureUser('123', OWNER);
+  assert.equal(store.setRole('123', 'admin').role, 'admin');
+  assert.equal(store.isAdmin('123', OWNER), true);
+  assert.equal(store.setRole('123', 'user').role, 'user');
+
+  const restricted = store.setRestrictions('123', { upload: true, bogus: true });
+  assert.deepEqual(restricted.restricted, { upload: true });
+  const cleared = store.setRestrictions('123', {});
+  assert.deepEqual(cleared.restricted, {});
+});
+
+test('reports: one open per reporter per plate, resolvable once', () => {
+  const store = freshStore();
+  const first = store.addReport('DLY-0BN', '123', 'It is a dirt cube.');
+  assert.equal(first.plateId, 'DLY-0BN');
+  assert.equal(first.reason, 'It is a dirt cube.');
+  assert.equal(store.addReport('DLY-0BN', '123', 'again').duplicate, true);
+
+  const other = store.addReport('DLY-0BN', '456', 'Also bad');
+  assert.equal(other.duplicate, undefined);
+
+  assert.equal(store.openReports().length, 2);
+  assert.equal(store.resolveReport(first.id, 'removed', OWNER), true);
+  assert.equal(store.resolveReport(first.id, 'dismissed', OWNER), false); // already closed
+  assert.equal(store.openReports().length, 1);
+});
+
+test('the forum: posts with comments, soft deletes, one-open-post rules', () => {
+  const store = freshStore();
+  const post = store.addForumPost('123', 'Kot', { title: 'My dirt house', body: 'Behold.', plateId: 'dly0bn' });
+  assert.equal(post.plateId, 'DLY-0BN'); // linked plate id normalizes
+  assert.equal(store.addForumPost('123', 'Kot', { title: '', body: 'x' }), null);
+  assert.equal(store.addForumPost('123', 'Kot', { title: 'x', body: '' }), null);
+
+  const comment = store.addForumComment(post.id, '456', 'Ala', 'Nice!');
+  assert.equal(comment.postId, post.id);
+  assert.equal(store.addForumComment(9999, '456', 'Ala', 'x'), null); // no such post
+  assert.equal(store.addForumComment(post.id, '456', 'Ala', ''), null);
+
+  assert.equal(store.listForumPosts().length, 1);
+  assert.equal(store.listForumComments(post.id).length, 1);
+
+  assert.equal(store.deleteForumPost(post.id), true);
+  assert.equal(store.listForumPosts().length, 0);
+  assert.equal(store.deleteForumPost(post.id), false);
+});
+
+test('the durable upload log counts the window', () => {
+  const store = freshStore();
+  store.recordUpload('123');
+  store.recordUpload('123');
+  assert.equal(store.countRecentUploads('123', 30 * 60 * 1000), 2);
+  assert.equal(store.countRecentUploads('456', 30 * 60 * 1000), 0);
+});

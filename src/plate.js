@@ -165,32 +165,45 @@ export async function validatePlate(buffer, { fileName, maxBytes } = {}) {
 /**
  * Injects the `author` object (shared spec, section 2) into the plate
  * metadata entry, keeping EVERY other zip entry byte-identical (same entry
- * names, same entry contents). Only `buildplate_metadata.json` is rewritten:
- * the parsed metadata gains the `author` key and is re-serialized compactly,
- * matching the exporter's compact style.
+ * names, same entry contents). Only `buildplate_metadata.json` is rewritten.
  *
  * @param {Buffer} buffer raw .buildplate bytes
  * @param {{name: string, discordId: string, avatarUrl: string}} author
  * @returns {Promise<Buffer>} the repacked .buildplate bytes
  */
 export async function injectAuthor(buffer, author) {
+  return patchMetadata(buffer, { author });
+}
+
+/**
+ * Merges arbitrary fields into the plate's `buildplate_metadata.json`,
+ * keeping EVERY other zip entry byte-identical (same entry names, same
+ * entry contents) — the editing half of injectAuthor: the site's authors
+ * change their plates' name/description/tags/price through this exact
+ * function, so an edited file is as clean as a fresh export.
+ *
+ * @param {Buffer} buffer raw .buildplate bytes
+ * @param {object} patch the metadata fields to merge in
+ * @returns {Promise<Buffer>} the repacked .buildplate bytes
+ */
+export async function patchMetadata(buffer, patch) {
   const source = await JSZip.loadAsync(buffer);
   const metadataFile = source.file(METADATA_ENTRY);
   if (metadataFile === null) {
-    throw new Error(`Cannot inject author: ${METADATA_ENTRY} is missing from the zip.`);
+    throw new Error(`Cannot patch metadata: ${METADATA_ENTRY} is missing from the zip.`);
   }
   const metadata = JSON.parse(await metadataFile.async('string'));
   if (metadata === null || typeof metadata !== 'object' || Array.isArray(metadata)) {
-    throw new Error(`Cannot inject author: ${METADATA_ENTRY} does not contain a JSON object.`);
+    throw new Error(`Cannot patch metadata: ${METADATA_ENTRY} does not contain a JSON object.`);
   }
 
   const rebuilt = new JSZip();
   for (const entry of Object.values(source.files)) {
     if (entry.dir) continue; // Directory nodes are recreated implicitly.
     if (entry.name === METADATA_ENTRY) {
-      // Spread preserves the original key insertion order; `author` is added
-      // last (or replaced in place when already present).
-      rebuilt.file(entry.name, JSON.stringify({ ...metadata, author }));
+      // Spread preserves the original key insertion order; the patched keys
+      // are replaced in place (or added last when new).
+      rebuilt.file(entry.name, JSON.stringify({ ...metadata, ...patch }));
     } else {
       rebuilt.file(entry.name, await entry.async('nodebuffer'));
     }

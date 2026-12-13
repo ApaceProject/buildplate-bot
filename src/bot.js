@@ -93,7 +93,7 @@ import { generateUniqueId, normalizeId } from './id.js';
 import { validatePlate, injectAuthor, PlateRejectReason } from './plate.js';
 import { createStorage } from './storage.js';
 import { createWebStore } from './webstore.js';
-import { createApiServer } from './api.js';
+import { createApiServer, OWNER_DISCORD_ID } from './api.js';
 import { loadWebConfig } from './webconfig.js';
 
 /** Exact reply for oversized submissions (fixed by the spec; limit: 1 MiB). */
@@ -128,6 +128,12 @@ export const SLASH_BUILDPLATE_NAME = 'buildplate';
 /** Name of the /version slash command: which build of the bot itself runs. */
 export const SLASH_VERSION_NAME = 'version';
 
+/** Name of the /restrict slash command: moderation from Discord. */
+export const SLASH_RESTRICT_NAME = 'restrict';
+
+/** The restriction flavors /restrict and the report buttons can set. */
+export const RESTRICTION_KINDS = ['upload', 'comment', 'suspended'];
+
 /**
  * The bot's own repository — where /version reads the running commit from
  * (the container is built from this repository's main branch). An env var
@@ -143,6 +149,11 @@ export const REMOVE_CANCEL_ID = 'remove-cancel';
 
 /** Prefix of the Delete-comment button on the website comments' moderation posts. */
 export const COMMENT_DELETE_PREFIX = 'comment-del:';
+
+/** Prefixes of the report-resolution buttons on the review channel posts. */
+export const REPORT_DISMISS_PREFIX = 'report-dismiss:';
+export const REPORT_REMOVE_PREFIX = 'report-remove:';
+export const REPORT_RESTRICT_PREFIX = 'report-restrict:';
 
 /**
  * The bot's slash commands, registered guild-scoped on startup (through the
@@ -164,6 +175,24 @@ export const SLASH_COMMANDS = [
   new SlashCommandBuilder()
     .setName(SLASH_VERSION_NAME)
     .setDescription('Show which build of the bot is running'),
+  new SlashCommandBuilder()
+    .setName(SLASH_RESTRICT_NAME)
+    .setDescription('Restrict an account from uploading, commenting, or entirely')
+    .addUserOption((option) =>
+      option.setName('user').setDescription('The account to restrict').setRequired(true)
+    )
+    .addStringOption((option) =>
+      option
+        .setName('type')
+        .setDescription('What to restrict')
+        .setRequired(true)
+        .addChoices(
+          { name: 'uploads', value: 'upload' },
+          { name: 'comments', value: 'comment' },
+          { name: 'account (suspended)', value: 'suspended' },
+          { name: 'nothing (lift all)', value: 'none' }
+        )
+    ),
 ];
 
 /**
@@ -715,7 +744,44 @@ export async function startBot(config = loadConfig()) {
         storage,
         clientId: applicationId,
         hooks: {
-          submitForReview: (buffer, author) => submitForReview(buffer, author, 'web'),
+          // The website publishes directly (post-moderation through reports);
+          // the Discord intake keeps its curator review unchanged.
+          publishDirect,
+          editPlate: (id, patch, actor) => storage.editMetadata(id, patch),
+          replacePlateFile: async (id, buffer, actor) => {
+            const validation = await validatePlate(buffer, {
+              fileName: `${actor.id}.buildplate`,
+              maxBytes: config.maxFileBytes,
+            });
+            if (!validation.ok) {
+              return validation.code === PlateRejectReason.TOO_LARGE
+                ? { status: 'too-big' }
+                : { status: 'invalid', message: validation.message };
+            }
+            const contentSha = sha256Hex(buffer);
+            let entry = null;
+            try {
+              entry = await storage.findDuplicate(contentSha, buffer.length);
+            } catch {
+              entry = null;
+            }
+            if (entry !== null && entry.id !== normalizeId(id)) {
+              return { status: 'duplicate' };
+            }
+            let current = null;
+            try {
+              current = await storage.findEntryById(id);
+            } catch {
+              current = null;
+            }
+            const author = current?.author ?? { name: actor.name, discordId: actor.id, avatarUrl: actor.avatar };
+            const plateBuffer = await injectAuthor(buffer, author);
+            await storage.replaceFile(id, plateBuffer, validation.preview, contentSha);
+            return { status: 'replaced' };
+          },
+          replaceThumbnail: (id, pngBuffer, actor) => storage.replaceThumbnail(id, pngBuffer),
+          removePlate: (plateId) => storage.remove(plateId),
+          onReport: postReportForReview,
           onComment: postCommentForModeration,
         },
       });
@@ -1141,6 +1207,153 @@ export async function startBot(config = loadConfig()) {
     return { status: 'awaiting', name: validation.name };
   }
 
+  /**
+   * The WEBSITE publish pipeline — post-moderation by design: a logged-in
+   * user's plate goes live IMMEDIATELY (reports can pull it later, from the
+   * review channel or the admin panel). Same validation and duplicate
+   * prevention as the Discord flow; no review post, no pending entry.
+   */
+  async function publishDirect(buffer, author) {
+    const validation = await validatePlate(buffer, {
+      fileName: `${author.discordId}.buildplate`,
+      maxBytes: config.maxFileBytes,
+    });
+    if (!validation.ok) {
+      return validation.code === PlateRejectReason.TOO_LARGE
+        ? { status: 'too-big' }
+        : { status: 'invalid', message: validation.message };
+    }
+    const contentSha = sha256Hex(buffer);
+    let duplicate = null;
+    try {
+      duplicate = await storage.findDuplicate(contentSha, buffer.length);
+    } catch (error) {
+      console.warn(`[bot] Duplicate check failed, continuing without it (${error.message}).`);
+    }
+    if (duplicate !== null) {
+      return { status: 'duplicate', name: duplicate.name, id: duplicate.id, url: `${config.siteBase}community.html#${duplicate.id}` };
+    }
+
+    const id = generateUniqueId(await storage.listUsedIds());
+    const plateBuffer = await injectAuthor(buffer, author);
+    await storage.publish({
+      id,
+      plateBuffer,
+      previewBuffer: validation.preview,
+      meta: {
+        name: validation.name,
+        type: validation.metadata.type,
+        description: validation.metadata.description,
+        tags: validation.metadata.tags,
+        price: validation.metadata.price,
+      },
+      author,
+      sourceSha256: contentSha,
+    });
+    const url = `${config.siteBase}community.html#${id}`;
+    dmAuthor(author.discordId, `Your buildplate "${validation.name}" is live in the community catalog: ${url}`).catch(() => {});
+    return { status: 'published', id, url, name: validation.name };
+  }
+
+  /**
+   * Posts one website report into the private review channel — the
+   * post-moderation queue. Curators decide from the buttons (Dismiss /
+   * Remove plate / Restrict the uploader).
+   */
+  async function postReportForReview(report) {
+    const channel = await privateChannel();
+    if (channel === null) return;
+    let entry = null;
+    try {
+      entry = await storage.findEntryById(report.plateId);
+    } catch {
+      entry = null;
+    }
+    const embed = new EmbedBuilder()
+      .setColor(COLORS.pending)
+      .setTitle(`Report: ${report.plateId}`)
+      .setDescription(report.reason ?? 'No reason given.')
+      .setFooter({ text: `Report #${report.id} · from the website · reported by <@${report.reporterId}>` });
+    if (entry !== null) {
+      embed.addFields(
+        { name: 'Plate', value: `${entry.name ?? report.plateId} · by <@${entry.author?.discordId ?? '?'}>` }
+      );
+    }
+    await channel.send({
+      embeds: [embed],
+      components: [
+        new ActionRowBuilder().addComponents(
+          new ButtonBuilder().setCustomId(`${REPORT_DISMISS_PREFIX}${report.id}`).setLabel('Dismiss').setStyle(ButtonStyle.Secondary),
+          new ButtonBuilder().setCustomId(`${REPORT_REMOVE_PREFIX}${report.id}`).setLabel('Remove plate').setStyle(ButtonStyle.Danger),
+          new ButtonBuilder().setCustomId(`${REPORT_RESTRICT_PREFIX}${report.id}`).setLabel('Remove + restrict uploader').setStyle(ButtonStyle.Danger)
+        ),
+      ],
+    });
+  }
+
+  /** Resolves a report the curators' way and acts on it. */
+  async function handleReportButton(interaction, reportId, action) {
+    if (!hasCuratorRole(interaction.member, config.allowedRoleId) && interaction.user.id !== OWNER_DISCORD_ID) {
+      await interaction.reply({ content: 'Only curators resolve reports.', ephemeral: true });
+      return;
+    }
+    const report = webStore.getReport(reportId);
+    if (report === null || report.status !== 'open') {
+      await interaction.reply({ content: `Report #${reportId} is already resolved.`, ephemeral: true });
+      return;
+    }
+    await interaction.deferReply({ ephemeral: true });
+    let note = `Report #${reportId} dismissed.`;
+    if (action !== 'dismiss') {
+      try {
+        await storage.remove(report.plateId);
+        note = `Removed ${report.plateId} from the catalog.`;
+      } catch (error) {
+        console.error('[bot] The report removal failed:', error);
+        await interaction.editReply(`Removing ${report.plateId} failed — ${error.message}.`);
+        return;
+      }
+      if (action === 'restrict') {
+        let entry = null;
+        try {
+          entry = await storage.findEntryById(report.plateId);
+        } catch {
+          entry = null;
+        }
+        const uploaderId = entry?.author?.discordId ?? null;
+        if (uploaderId !== null) {
+          webStore.setRestrictions(uploaderId, { upload: true });
+          note += ` Uploader <@${uploaderId}> can no longer publish.`;
+        }
+      }
+    }
+    webStore.resolveReport(reportId, action === 'dismiss' ? 'dismissed' : 'removed', interaction.user.id);
+    await interaction.editReply(note);
+  }
+
+  /** /restrict — moderation from Discord, curator-gated (owner passes too). */
+  async function handleRestrictCommand(interaction) {
+    if (!hasCuratorRole(interaction.member, config.allowedRoleId) && interaction.user.id !== OWNER_DISCORD_ID) {
+      await interaction.reply({ content: 'Only curators restrict accounts.', ephemeral: true });
+      return;
+    }
+    const targetUser = interaction.options.getUser('user', true);
+    const type = interaction.options.getString('type', true);
+    if (targetUser.bot) {
+      await interaction.reply({ content: 'That is a bot, not an account.', ephemeral: true });
+      return;
+    }
+    webStore.ensureUser(targetUser.id, OWNER_DISCORD_ID);
+    const user =
+      type === 'none'
+        ? webStore.setRestrictions(targetUser.id, {})
+        : webStore.setRestrictions(targetUser.id, { [type]: true });
+    const flags = Object.keys(user.restricted).join(', ');
+    await interaction.reply(
+      `<@${targetUser.id}> is now restricted: ${flags === '' ? 'nothing' : flags}.`
+    );
+  }
+
   client.on(Events.MessageCreate, async (message) => {
     try {
       if (message.author.bot) return;
@@ -1212,11 +1425,28 @@ export async function startBot(config = loadConfig()) {
         await handleVersionCommand(interaction);
         return;
       }
+      if (interaction.isChatInputCommand() && interaction.commandName === SLASH_RESTRICT_NAME) {
+        await handleRestrictCommand(interaction);
+        return;
+      }
       if (interaction.isChatInputCommand() && interaction.commandName === SLASH_BUILDPLATE_NAME) {
         await handleBuildplateCommand(interaction);
         return;
       }
       if (interaction.isButton()) {
+        // The report-resolution row under a website report post. Curator
+        // gate inside the handler, like every destructive action.
+        for (const [prefix, action] of [
+          [REPORT_DISMISS_PREFIX, 'dismiss'],
+          [REPORT_REMOVE_PREFIX, 'remove'],
+          [REPORT_RESTRICT_PREFIX, 'restrict'],
+        ]) {
+          const reportParts = parsePrefixedId(interaction.customId, prefix);
+          if (reportParts !== null && reportParts.length === 1 && /^\d+$/.test(reportParts[0])) {
+            await handleReportButton(interaction, Number(reportParts[0]), action);
+            return;
+          }
+        }
         // The Delete button of a website-comment moderation post. Curator
         // gate inside the handler, like every destructive action.
         const commentParts = parsePrefixedId(interaction.customId, COMMENT_DELETE_PREFIX);

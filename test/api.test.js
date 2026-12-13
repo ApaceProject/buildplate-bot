@@ -32,20 +32,26 @@ function stubStorage(entry = null) {
 function startServer({ entry = null, hooks = {}, config = webConfig() } = {}) {
   const store = createWebStore(':memory:');
   const calls = { comments: [], submits: [] };
+  // The harness wraps the two hooks it counts calls for and passes every
+  // other hook (onReport, editPlate, replacePlateFile, ...) straight through.
+  const wrappedHooks = {
+    removePlate: async () => {},
+    ...hooks,
+    publishDirect: async (buffer, author) => {
+      calls.submits.push({ buffer, author });
+      return hooks.publishDirect ? hooks.publishDirect(buffer, author) : { status: 'published', id: 'DLY-0BN', url: 'https://site/x', name: 'Test Plate' };
+    },
+    onComment: async (comment) => {
+      calls.comments.push(comment);
+      if (hooks.onComment) return hooks.onComment(comment);
+    },
+  };
   const { server } = createApiServer({
     webConfig: config,
     store,
     storage: stubStorage(entry),
     clientId: 'app-123',
-    hooks: {
-      submitForReview: async (buffer, author) => {
-        calls.submits.push({ buffer, author });
-        return hooks.submitForReview ? hooks.submitForReview(buffer, author) : { status: 'awaiting', name: 'Test Plate' };
-      },
-      onComment: async (comment) => {
-        calls.comments.push(comment);
-      },
-    },
+    hooks: wrappedHooks,
   });
   return new Promise((resolve) => {
     server.listen(0, '127.0.0.1', () => {
@@ -264,14 +270,18 @@ test('profiles: read public, write with a session', async () => {
   ctx.server.close();
 });
 
-test('/auth/me verifies the token and names the identity', async () => {
+test('/auth/me verifies the token, names the identity and seeds the account', async () => {
   const ctx = await startServer();
   const identity = { id: '42', name: 'Kot', avatar: 'https://cdn/x.png' };
   const token = buildSessionToken(identity, webConfig().sessionSecret, Date.now());
 
   const response = await fetch(`${ctx.base}/auth/me`, { headers: { Authorization: `Bearer ${token}` } });
   assert.equal(response.status, 200);
-  assert.deepEqual(await json(response), { identity });
+  const payload = await json(response);
+  assert.deepEqual(payload.identity, identity);
+  assert.equal(payload.user.discordId, '42');
+  assert.equal(payload.user.role, 'user'); // the owner alone is born an admin
+  assert.deepEqual(payload.user.restricted, {});
   ctx.server.close();
 });
 
@@ -353,9 +363,10 @@ test('submit requires a session, caps the size, and maps pipeline results', asyn
     headers: { Authorization: `Bearer ${token}`, Origin: SITE },
     body: Buffer.from('zip-bytes'),
   });
-  assert.equal(response.status, 202);
+  assert.equal(response.status, 201); // direct publish: post-moderation
   const payload = await json(response);
-  assert.equal(payload.status, 'awaiting');
+  assert.equal(payload.status, 'published');
+  assert.equal(payload.id, 'DLY-0BN');
   assert.equal(ctx.calls.submits.length, 1);
   assert.equal(ctx.calls.submits[0].author.discordId, '42');
 
@@ -365,7 +376,7 @@ test('submit requires a session, caps the size, and maps pipeline results', asyn
 test('submit maps the duplicate and invalid pipeline results to HTTP codes', async () => {
   const ctx = await startServer({
     hooks: {
-      submitForReview: async () => ({ status: 'duplicate', name: 'X', id: 'DLY-0BN', url: 'https://site/x' }),
+      publishDirect: async () => ({ status: 'duplicate', name: 'X', id: 'DLY-0BN', url: 'https://site/x' }),
     },
   });
   const identity = { id: '42', name: 'Kot', avatar: 'https://cdn/x.png' };
@@ -387,5 +398,221 @@ test('unknown routes answer 404 as JSON', async () => {
   const response = await fetch(`${ctx.base}/api/nothing`);
   assert.equal(response.status, 404);
   assert.equal((await json(response)).error, 'Not found.');
+  ctx.server.close();
+});
+
+// ------------------- accounts, reports, forum, admin -------------------
+
+const OWNER = '779242486186246155';
+
+function tokenFor(id, name) {
+  return buildSessionToken({ id, name, avatar: 'https://cdn/x.png' }, webConfig().sessionSecret, Date.now());
+}
+
+test('the owner logs in as the born admin; the upload limit is enforced durably', async () => {
+  const ctx = await startServer();
+  const ownerToken = tokenFor(OWNER, 'Owner');
+  const me = await json(
+    await fetch(`${ctx.base}/auth/me`, { headers: { Authorization: `Bearer ${ownerToken}` } })
+  );
+  assert.equal(me.user.role, 'admin');
+
+  // Six uploads in the window pass; the seventh answers 429.
+  for (let i = 0; i < 6; i++) {
+    const ok = await fetch(`${ctx.base}/api/submit`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${ownerToken}`, Origin: SITE },
+      body: Buffer.from('zip'),
+    });
+    assert.equal(ok.status, 201);
+  }
+  const seventh = await fetch(`${ctx.base}/api/submit`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${ownerToken}`, Origin: SITE },
+    body: Buffer.from('zip'),
+  });
+  assert.equal(seventh.status, 429);
+  ctx.server.close();
+});
+
+test('a restricted account cannot publish or comment', async () => {
+  const ctx = await startServer();
+  const token = tokenFor('123', 'Kot');
+  // Seed the restriction through the admin surface first.
+  const adminToken = tokenFor(OWNER, 'Owner');
+  const restrict = await fetch(`${ctx.base}/api/admin/users/123/restrictions`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json', Origin: SITE },
+    body: JSON.stringify({ upload: true, comment: true }),
+  });
+  assert.equal(restrict.status, 200);
+
+  const upload = await fetch(`${ctx.base}/api/submit`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, Origin: SITE },
+    body: Buffer.from('zip'),
+  });
+  assert.equal(upload.status, 403);
+
+  const comment = await fetch(`${ctx.base}/api/plates/DLY-0BN/comments`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', Origin: SITE },
+    body: JSON.stringify({ body: 'hi' }),
+  });
+  assert.equal(comment.status, 403);
+  ctx.server.close();
+});
+
+test('reports land, hit the moderation hook once, and resolve', async () => {
+  const reported = [];
+  const ctx = await startServer({
+    entry: {
+      id: 'DLY-0BN',
+      file: 'https://raw/x.buildplate',
+      author: { discordId: '999' },
+    },
+    hooks: {
+      onReport: async (report) => reported.push(report),
+    },
+  });
+  const token = tokenFor('123', 'Kot');
+  const adminToken = tokenFor(OWNER, 'Owner');
+
+  const first = await fetch(`${ctx.base}/api/plates/DLY-0BN/report`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', Origin: SITE },
+    body: JSON.stringify({ reason: 'It is just dirt.' }),
+  });
+  assert.equal(first.status, 201);
+  const again = await fetch(`${ctx.base}/api/plates/DLY-0BN/report`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', Origin: SITE },
+    body: JSON.stringify({ reason: 'still dirt' }),
+  });
+  assert.equal((await json(again)).status, 'already-reported');
+  assert.equal(reported.length, 1); // the hook fired once — the duplicate did not re-fire it
+
+  const removed = [];
+  const list = await json(
+    await fetch(`${ctx.base}/api/admin/reports`, { headers: { Authorization: `Bearer ${adminToken}` } })
+  );
+  assert.equal(list.reports.length, 1);
+
+  const resolve = await fetch(`${ctx.base}/api/admin/reports/${list.reports[0].id}/resolve`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json', Origin: SITE },
+    body: JSON.stringify({ action: 'remove', restrictUploader: 'upload' }),
+  });
+  assert.equal(resolve.status, 200);
+  const empty = await json(
+    await fetch(`${ctx.base}/api/admin/reports`, { headers: { Authorization: `Bearer ${adminToken}` } })
+  );
+  assert.equal(empty.reports.length, 0);
+  ctx.server.close();
+});
+
+test('the forum serves the feed, posts, comments and author deletes', async () => {
+  const ctx = await startServer();
+  const token = tokenFor('123', 'Kot');
+  const other = tokenFor('456', 'Ala');
+  const adminToken = tokenFor(OWNER, 'Owner');
+
+  const feedBefore = await json(await fetch(`${ctx.base}/api/forum/posts`));
+  assert.deepEqual(feedBefore.posts, []);
+
+  const denied = await fetch(`${ctx.base}/api/forum/posts`, { method: 'POST', body: '{"title":"x"}' });
+  assert.equal(denied.status, 401);
+
+  const post = await fetch(`${ctx.base}/api/forum/posts`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', Origin: SITE },
+    body: JSON.stringify({ title: 'Behold my dirt house', body: 'Render attached.', plateId: 'DLY-0BN' }),
+  });
+  assert.equal(post.status, 201);
+  const postId = (await json(post)).id;
+
+  const comment = await fetch(`${ctx.base}/api/forum/posts/${postId}`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${other}`, 'Content-Type': 'application/json', Origin: SITE },
+    body: JSON.stringify({ body: 'Nice!' }),
+  });
+  assert.equal(comment.status, 201);
+
+  const thread = await json(await fetch(`${ctx.base}/api/forum/posts/${postId}`));
+  assert.equal(thread.post.title, 'Behold my dirt house');
+  assert.equal(thread.comments.length, 1);
+  assert.equal(thread.comments[0].authorName, 'Ala');
+
+  const foreignDelete = await fetch(`${ctx.base}/api/forum/posts/${postId}/delete`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${other}` },
+  });
+  assert.equal(foreignDelete.status, 403);
+
+  const ownDelete = await fetch(`${ctx.base}/api/forum/posts/${postId}/delete`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  assert.equal(ownDelete.status, 200);
+  ctx.server.close();
+});
+
+test('admins appoint admins; the owner cannot be demoted', async () => {
+  const ctx = await startServer();
+  const adminToken = tokenFor(OWNER, 'Owner');
+  const promote = await fetch(`${ctx.base}/api/admin/users/123/role`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json', Origin: SITE },
+    body: JSON.stringify({ role: 'admin' }),
+  });
+  assert.equal(promote.status, 200);
+  assert.equal((await json(promote)).user.role, 'admin');
+
+  const demoteOwner = await fetch(`${ctx.base}/api/admin/users/${OWNER}/role`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json', Origin: SITE },
+    body: JSON.stringify({ role: 'user' }),
+  });
+  assert.equal(demoteOwner.status, 403);
+
+  // A plain user never reaches the admin surface.
+  const pleb = await fetch(`${ctx.base}/api/admin/users`, { headers: { Authorization: `Bearer ${tokenFor('999', 'x')}` } });
+  assert.equal(pleb.status, 403);
+  ctx.server.close();
+});
+
+test('plate edits check the author, then reach the edit hook', async () => {
+  const edited = [];
+  const ctx = await startServer({
+    entry: {
+      id: 'DLY-0BN',
+      file: 'https://raw/x.buildplate',
+      author: { discordId: '123' },
+    },
+    hooks: {
+      editPlate: async (id, patch) => {
+        edited.push({ id, patch });
+        return { entry: { id, ...patch } };
+      },
+    },
+  });
+  const author = tokenFor('123', 'Author');
+  const stranger = tokenFor('456', 'Stranger');
+
+  const denied = await fetch(`${ctx.base}/api/plates/DLY-0BN`, {
+    method: 'PUT',
+    headers: { Authorization: `Bearer ${stranger}`, 'Content-Type': 'application/json', Origin: SITE },
+    body: JSON.stringify({ description: 'hacked' }),
+  });
+  assert.equal(denied.status, 403);
+
+  const ok = await fetch(`${ctx.base}/api/plates/DLY-0BN`, {
+    method: 'PUT',
+    headers: { Authorization: `Bearer ${author}`, 'Content-Type': 'application/json', Origin: SITE },
+    body: JSON.stringify({ description: 'A much nicer description.' }),
+  });
+  assert.equal(ok.status, 200);
+  assert.equal(edited.length, 1);
+  assert.equal(edited[0].patch.description, 'A much nicer description.');
   ctx.server.close();
 });

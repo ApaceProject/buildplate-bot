@@ -29,6 +29,7 @@
 import { addToIndex, createGitHubClient, FILES_DIR, INDEX_PATH, INDEX_SCHEMA_VERSION, rawUrlFor } from './github.js';
 import { sha256Hex } from './hash.js';
 import { normalizeId } from './id.js';
+import { patchMetadata } from './plate.js';
 
 // Re-exported so the storage module keeps its public surface in one place.
 export { addToIndex, FILES_DIR, INDEX_PATH, INDEX_SCHEMA_VERSION };
@@ -293,5 +294,117 @@ export function createStorage(config, deps = {}) {
     });
   }
 
-  return { repo, branch, listUsedIds, publish, remove, findDuplicate, findEntryById };
+  /**
+   * Edits a published buildplate in place — the site's author edit. The
+   * metadata fields (name/description/tags/price) live BOTH inside the
+   * plate file and in the catalog entry, so both are rewritten: the file's
+   * `buildplate_metadata.json` is patched (every other zip entry
+   * byte-identical, plate.js patchMetadata), the file is committed, and the
+   * index entry is patched with the new fields plus the new fingerprints
+   * and size. The author object never changes here.
+   *
+   * @param {string} id community ID in any display form
+   * @param {{name?: string, description?: string, tags?: string[], price?: number | null}} meta
+   * @returns {Promise<{entry: object} | {error: 'not-found'}>}
+   */
+  async function editMetadata(id, meta) {
+    const normalized = normalizeId(id);
+    if (normalized === null) return { error: 'not-found' };
+    const entry = await findEntryById(normalized);
+    if (entry === null) return { error: 'not-found' };
+
+    const patch = {};
+    if (typeof meta.name === 'string' && meta.name.trim() !== '') patch.name = meta.name.trim().slice(0, 100);
+    if (typeof meta.description === 'string') patch.description = meta.description.trim().slice(0, 2000);
+    if (Array.isArray(meta.tags)) {
+      patch.tags = meta.tags
+        .filter((tag) => typeof tag === 'string' && tag.trim() !== '')
+        .map((tag) => tag.trim().slice(0, 40))
+        .slice(0, 10);
+    }
+    if (meta.price === null || (typeof meta.price === 'number' && meta.price >= 0)) patch.price = meta.price;
+
+    let currentBytes;
+    try {
+      currentBytes = await github.getFile(filePath(normalized));
+    } catch {
+      currentBytes = null;
+    }
+
+    await withIndexLock(async () => {
+      let sizeBytes = entry.sizeBytes;
+      let sha256 = entry.sha256;
+      if (currentBytes !== null) {
+        const patchedFile = await patchMetadata(currentBytes, patch);
+        await github.putFile(filePath(normalized), patchedFile, `community: edit buildplate ${normalized}`);
+        sizeBytes = patchedFile.length;
+        sha256 = sha256Hex(patchedFile);
+      }
+      await github.patchIndex(normalized, { ...patch, sizeBytes, sha256 }, `community: edit buildplate ${normalized}`);
+    });
+
+    return { entry: { ...entry, ...patch } };
+  }
+
+  /**
+   * Replaces a published buildplate's FILE — the author's "upload a new
+   * version". The new bytes must already be valid (validated by the caller)
+   * and carry the author (injected by the caller); the thumbnail from the
+   * new file's preview.png is replaced too, and the index entry gets the
+   * new fingerprints and size.
+   *
+   * @param {string} id community ID in any display form
+   * @param {Buffer} plateBuffer new plate bytes (author already injected)
+   * @param {Buffer | null} previewBuffer the new file's preview.png, or null
+   * @param {string} sourceSha256 sha256Hex of the SUBMITTED (pre-injection) bytes
+   * @returns {Promise<{error: 'not-found'} | {error: undefined}>}
+   */
+  async function replaceFile(id, plateBuffer, previewBuffer, sourceSha256) {
+    const normalized = normalizeId(id);
+    if (normalized === null) return { error: 'not-found' };
+    const entry = await findEntryById(normalized);
+    if (entry === null) return { error: 'not-found' };
+
+    await withIndexLock(async () => {
+      await github.putFile(filePath(normalized), plateBuffer, `community: replace buildplate file ${normalized}`);
+      if (previewBuffer !== null) {
+        await github.putFile(thumbnailPath(normalized), previewBuffer, `community: replace buildplate thumbnail ${normalized}`);
+      }
+      await github.patchIndex(
+        normalized,
+        {
+          sizeBytes: plateBuffer.length,
+          sha256: sha256Hex(plateBuffer),
+          sourceSha256,
+        },
+        `community: replace buildplate ${normalized}`
+      );
+    });
+    return {};
+  }
+
+  /** Replaces just the thumbnail file (same URL, new bytes). */
+  async function replaceThumbnail(id, pngBuffer) {
+    const normalized = normalizeId(id);
+    if (normalized === null) return { error: 'not-found' };
+    const entry = await findEntryById(normalized);
+    if (entry === null) return { error: 'not-found' };
+    await withIndexLock(async () => {
+      await github.putFile(thumbnailPath(normalized), pngBuffer, `community: replace buildplate thumbnail ${normalized}`);
+    });
+    return {};
+  }
+
+  return {
+    repo,
+    branch,
+    listUsedIds,
+    publish,
+    remove,
+    findDuplicate,
+    findEntryById,
+    editMetadata,
+    replaceFile,
+    replaceThumbnail,
+  };
 }
