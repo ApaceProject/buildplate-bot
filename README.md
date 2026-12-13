@@ -163,8 +163,8 @@ fine-grained token with repository access to `ApaceProject/buildplates` and
 
 ## Environment variables
 
-The bot reads EXACTLY these seven variables and nothing else. Copy
-`.env.example` to `.env` and fill it in. Never commit the real `.env`.
+Seven are required. Copy `.env.example` to `.env` and fill it in. Never
+commit the real `.env`.
 
 | Variable | Meaning |
 | --- | --- |
@@ -175,6 +175,54 @@ The bot reads EXACTLY these seven variables and nothing else. Copy
 | `GITHUB_TOKEN` | Token with Contents write access to the catalog repository. |
 | `GITHUB_REPO` | The public catalog repository the bot commits to, e.g. `https://github.com/ApaceProject/buildplates` (or `ApaceProject/buildplates`). |
 | `BRANCH` | The catalog repository branch the bot commits to (`dev` or `main`); also the website folder for the approval DM. |
+
+## The community website API
+
+The same process also runs a small HTTP server (src/api.js, `node:http`, no
+extra dependencies) that backs the community website's dynamic features:
+fire and trophy reactions, the download counter, Discord login, editable
+profiles, comments and web uploads. It is entirely OPTIONAL — without the
+variables below the Discord side works exactly as before and only the
+routes that need a missing value answer 503.
+
+| Variable | Meaning |
+| --- | --- |
+| `API_PORT` | Port the API listens on inside the container. Default `3000`; Coolify proxies the public https domain onto it. |
+| `PUBLIC_API_BASE` | The public https origin of the API, e.g. `https://community.choroszcz.org`. Builds the OAuth redirect URIs; without it login is disabled. |
+| `SESSION_SECRET` | HMAC key for login tokens (`openssl rand -hex 32`). Without it logins die on every restart. |
+| `DISCORD_CLIENT_SECRET` | OAuth2 client secret of the bot's own application (Developer Portal → OAuth2). Without it login is disabled. |
+| `WEBSTORE_PATH` | SQLite file path. Default `/data/community.db` — mount a volume (docker-compose.yml does). |
+
+Routes (CORS allow-list: the GitHub Pages site; login via Discord OAuth2
+"identify", token handed to the site through the URL fragment, then sent as
+`Authorization: Bearer …`):
+
+```
+GET  /api/health                  liveness + whether login is configured
+GET  /auth/start                 302 to Discord's OAuth consent
+GET  /auth/callback               code exchange -> back to the site, logged in
+GET  /auth/me                     the logged-in identity
+POST /api/plates/<ID>/fire       anonymous fire reaction, one per device key
+POST /api/plates/<ID>/trophy     logged-in trophy, one per Discord account
+GET  /api/plates/<ID>/download   count 'web' + 302 to the raw catalog file
+POST /api/plates/<ID>/import      count 'code' (the Apace panel pings on import)
+GET  /api/plates/stats?ids=…     fire/trophy/downloads for a card grid, one call
+GET  /api/profile/<discordId>     public profile record
+GET  /api/profile                 own record (login)
+PUT  /api/profile                 upsert own record (login)
+GET  /api/plates/<ID>/comments   public, oldest first
+POST /api/plates/<ID>/comments   write (login) — every comment is posted to
+                                  the private channel with a Delete button
+POST /api/submit                 raw .buildplate bytes (login) -> the SAME
+                                  review pipeline as a Discord submission
+```
+
+Web uploads reuse the exact intake pipeline (`submitForReview` in src/bot.js):
+same validation, same duplicate prevention, same curator Approve/Reject,
+same publish path — the review embed footer just reads "via website".
+The SQLite store (src/webstore.js, `node:sqlite`) is a separate database
+for reactions, counters, profiles and comments; the catalog repository
+and its `index.json` stay untouched.
 
 ## Storage
 
@@ -247,8 +295,10 @@ environment always wins over a `.env` file (`src/config.js` merges both):
 - **Anywhere with Docker:** `docker compose up -d --build` with a real `.env`
   next to `docker-compose.yml`.
 
-The bot is a long-running outbound-only process — no ports, no ingress. A
-crash exits the container and `restart: unless-stopped` brings it back.
+The bot is a long-running process with one optional ingress: the community
+website API (default port 3000, src/api.js). Without it the bot stays
+outbound-only, exactly as before. A crash exits the container and
+`restart: unless-stopped` brings it back.
 Inside a running container, `docker compose exec buildplate-bot npm run
 check:gh` re-checks the GitHub token, the catalog repository and the write
 round trip.
@@ -269,9 +319,13 @@ mocked fetch (newest-first index updates with one conflict retry, index
 removals, file deletion with sha handling, branch field in every PUT and
 DELETE), the catalog storage adapter against an injected fake client
 (exact paths and commit messages, absolute raw URLs, fingerprinted
-entries, removal of file + thumbnail + index entry), and the bot's exact
-reply texts — including the `/buildplate` command definition, its button
-row and its removal confirmation.
+entries, removal of file + thumbnail + index entry), the bot's exact
+reply texts — including the `/buildplate` and `/version` command
+definitions, the button rows and the removal confirmation — the SQLite web
+store (toggles, counters, profiles, comments) and the whole website API
+against a real HTTP server on an ephemeral port (reactions, stats,
+downloads, login tokens, the OAuth code exchange with an injected fetch,
+profiles, comments, web submits).
 
 ## Project layout
 
@@ -283,7 +337,13 @@ src/plate.js     .buildplate zip parsing, validation, preview, author injection
 src/github.js    GitHub Contents API client + raw public URLs
 src/storage.js   catalog storage: publish and remove plates, thumbnails and
                  index.json (fingerprinted entries + duplicate lookup)
-src/bot.js       the Discord client, the approval flow, the `!plate` command
-                 and the `/buildplate` slash command with its buttons
+src/webconfig.js the OPTIONAL website-API variables (port, OAuth, secrets)
+src/webstore.js  SQLite behind the website: reactions, download counters,
+                 profiles, comments (node:sqlite, zero dependencies)
+src/api.js       the website API: http server, Discord OAuth login, session
+                 tokens, all /api routes
+src/bot.js       the Discord client, the approval flow, the `!plate` command,
+                 the `/buildplate` + `/version` slash commands with their
+                 buttons, and the shared submission pipeline both intakes use
 scripts/check-gh.js  GitHub token, repository, branch and write round-trip check
 ```

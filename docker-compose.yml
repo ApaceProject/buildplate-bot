@@ -1,11 +1,21 @@
 # Quick deploy for Coolify (resource type: Docker Compose) and local runs.
 #
 # Coolify: create a Docker Compose resource from this repo, then paste the
-# seven variables from .env.example (filled in: DISCORD_TOKEN,
+# seven required variables from .env.example (filled in: DISCORD_TOKEN,
 # ALLOWED_ROLE_ID, PUBLIC_CHANNEL_ID, PRIVATE_CHANNEL_ID, GITHUB_TOKEN,
 # GITHUB_REPO, BRANCH) into the resource's Environment tab — Coolify writes
 # them to an .env file next to this compose file, and the env_file entry
-# below feeds them to the container.
+# below feeds them to the container. For the community website API also set
+# the optional block (API_PORT, PUBLIC_API_BASE, SESSION_SECRET,
+# DISCORD_CLIENT_SECRET) — see .env.example.
+#
+# The API port: the service listens on 3000 inside the container (API_PORT
+# overrides). In Coolify, set the service port to 3000 and attach your
+# domain — Coolify terminates TLS and proxies the domain onto it. Locally,
+# the ports mapping below publishes the same port on the host.
+#
+# The SQLite database (reactions, counters, profiles, comments) lives in
+# the volume below — mount it, or every redeploy forgets the community.
 #
 # Local: put your real .env next to this file, then:
 #   docker compose up -d --build
@@ -22,3 +32,10 @@ services:
       # exactly what to fill in).
       - path: .env
         required: false
+    ports:
+      - "3000" # the community website API (EXPOSED_PORT:CONTAINER — Coolify manages the public side)
+    volumes:
+      - bot-data:/data # SQLite: fire/trophy reactions, download counters, profiles, comments
+
+volumes:
+  bot-data:

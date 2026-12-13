@@ -90,8 +90,11 @@ import {
 import { loadConfig } from './config.js';
 import { sha256Hex } from './hash.js';
 import { generateUniqueId, normalizeId } from './id.js';
-import { validatePlate, injectAuthor } from './plate.js';
+import { validatePlate, injectAuthor, PlateRejectReason } from './plate.js';
 import { createStorage } from './storage.js';
+import { createWebStore } from './webstore.js';
+import { createApiServer } from './api.js';
+import { loadWebConfig } from './webconfig.js';
 
 /** Exact reply for oversized submissions (fixed by the spec; limit: 1 MiB). */
 export const REPLY_TOO_BIG = 'File too big (max 1 MB).';
@@ -137,6 +140,9 @@ export const SERVE_CUSTOM_ID_PREFIX = 'serve:';
 export const REMOVE_CUSTOM_ID_PREFIX = 'remove:';
 export const REMOVE_CONFIRM_PREFIX = 'remove-confirm:';
 export const REMOVE_CANCEL_ID = 'remove-cancel';
+
+/** Prefix of the Delete-comment button on the website comments' moderation posts. */
+export const COMMENT_DELETE_PREFIX = 'comment-del:';
 
 /**
  * The bot's slash commands, registered guild-scoped on startup (through the
@@ -562,6 +568,7 @@ const COLORS = {
  */
 export async function startBot(config = loadConfig()) {
   const storage = createStorage(config);
+  const webConfig = loadWebConfig(process.env);
   // For /version — when this very process started (also the earliest the
   // cached build below could have been read).
   const startedAtMs = Date.now();
@@ -578,7 +585,7 @@ export async function startBot(config = loadConfig()) {
     intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMessages, GatewayIntentBits.MessageContent],
   });
 
-  function reviewEmbed({ name, meta, authorId, authorName, sizeBytes, preview }) {
+  function reviewEmbed({ name, meta, authorId, authorName, sizeBytes, preview, via = null }) {
     // The preview rides along as the message upload and the embed
     // references it as attachment://preview.png — Discord binds the upload
     // to the embed media, so the picture renders exactly once, INSIDE the
@@ -592,7 +599,7 @@ export async function startBot(config = loadConfig()) {
         { name: 'Description', value: meta.description.slice(0, 1024) },
         { name: 'Tags', value: meta.tags.join(', ').slice(0, 1024) }
       )
-      .setFooter({ text: `Submitted by ${authorName} — pending review` });
+      .setFooter({ text: `Submitted by ${authorName} — pending review${via === null ? '' : ` · via ${via}`}` });
     if (preview !== null) embed.setImage('attachment://preview.png');
     // Author mention + Discord ID.
     embed.addFields({ name: 'Author', value: `<@${authorId}>\n${authorId}` });
@@ -633,6 +640,55 @@ export async function startBot(config = loadConfig()) {
     }
   }
 
+  // --- the community website API (src/api.js) ------------------------------
+  // The SQLite store behind fire/trophy reactions, download counters,
+  // profiles and comments — one file on the container volume. Every write
+  // goes through the API layer; the catalog repository stays untouched.
+  const webStore = createWebStore(process.env.WEBSTORE_PATH ?? '/data/community.db');
+  let apiStarted = false;
+
+  /**
+   * Posts every new website comment into the private review channel with a
+   * Delete button — curators moderate without any admin UI. A failing post
+   * is fine: the comment is already stored.
+   */
+  async function postCommentForModeration(comment) {
+    const channel = await privateChannel();
+    if (channel === null) return;
+    await channel.send({
+      embeds: [
+        new EmbedBuilder()
+          .setColor(COLORS.pending)
+          .setTitle(`Comment on ${comment.plateId}`)
+          .setDescription(comment.body.slice(0, 4096))
+          .addFields({ name: 'Author', value: `<@${comment.discordId}>\n${comment.discordId}` })
+          .setFooter({ text: `Comment #${comment.id} · from the website · by ${comment.authorName}` }),
+      ],
+      components: [
+        new ActionRowBuilder().addComponents(
+          new ButtonBuilder()
+            .setCustomId(`${COMMENT_DELETE_PREFIX}${comment.id}`)
+            .setLabel('Delete comment')
+            .setStyle(ButtonStyle.Danger)
+        ),
+      ],
+    });
+  }
+
+  /** The Delete button under a moderation post: curator-gated, instant. */
+  async function handleCommentDelete(interaction, commentId) {
+    if (!hasCuratorRole(interaction.member, config.allowedRoleId)) {
+      await interaction.reply({ content: 'Only curators can moderate comments.', ephemeral: true });
+      return;
+    }
+    await interaction.deferUpdate();
+    const deleted = webStore.deleteComment(commentId);
+    await interaction.editReply({
+      content: deleted ? `Comment #${commentId} deleted.` : `Comment #${commentId} was already deleted.`,
+      components: [],
+    });
+  }
+
   client.once(Events.ClientReady, async (ready) => {
     console.log(`[bot] Logged in as ${ready.user.tag} (catalog repo ${storage.repo}, branch ${storage.branch}).`);
     console.log(`[bot] Watching intake channel ${config.publicChannelId}; review channel ${config.privateChannelId} (curator role ${config.allowedRoleId}).`);
@@ -644,6 +700,36 @@ export async function startBot(config = loadConfig()) {
     } catch (error) {
       // Registration is additive — the intake flow and !plate work without it.
       console.error('[bot] Slash command registration failed:', error);
+    }
+
+    // The website API starts once the application id is known (OAuth links
+    // need it). A missing web config value only disables the routes that
+    // need it — the Discord side never depends on this server.
+    if (apiStarted) return;
+    apiStarted = true;
+    try {
+      const applicationId = ready.application?.id ?? (await client.application?.fetch())?.id ?? null;
+      const { server, loginEnabled } = createApiServer({
+        webConfig,
+        store: webStore,
+        storage,
+        clientId: applicationId,
+        hooks: {
+          submitForReview: (buffer, author) => submitForReview(buffer, author, 'web'),
+          onComment: postCommentForModeration,
+        },
+      });
+      server.listen(webConfig.port, '0.0.0.0', () => {
+        console.log(`[api] Community API on port ${webConfig.port} (login ${loginEnabled ? 'enabled' : 'DISABLED'}).`);
+        if (webConfig.sessionSecretEphemeral) {
+          console.warn('[api] SESSION_SECRET is not set — logins die on every restart.');
+        }
+        if (webConfig.publicApiBase === null) {
+          console.warn('[api] PUBLIC_API_BASE is not set — OAuth login is disabled.');
+        }
+      });
+    } catch (error) {
+      console.error(`[api] The website API could not start: ${error.message}`);
     }
   });
 
@@ -951,6 +1037,110 @@ export async function startBot(config = loadConfig()) {
     await interaction.update({ content: REPLY_REMOVE_CANCELLED, components: [] });
   }
 
+  /** The one text channel both the review posts and the comment log go to. */
+  async function privateChannel() {
+    const channel = await client.channels.fetch(config.privateChannelId);
+    if (channel === null || !channel.isTextBased()) {
+      console.error('[bot] PRIVATE_CHANNEL_ID is not a text channel — cannot post the review.');
+      return null;
+    }
+    return channel;
+  }
+
+  /**
+   * The shared submission pipeline — ONE flow behind BOTH intakes: the
+   * Discord channel and the website's upload button (src/api.js). Validation,
+   * duplicate prevention and the review post are byte-for-byte the same
+   * everywhere; only the feedback differs (a message reply vs. an HTTP
+   * response). `author` is {name, discordId, avatarUrl}; `source` adds a
+   * "via website" marker to the review embed footer.
+   *
+   * Returns a structured result the caller renders:
+   *   {status: 'awaiting', name}
+   *   {status: 'too-big'}
+   *   {status: 'invalid', message}
+   *   {status: 'duplicate-pending'}
+   *   {status: 'duplicate', name, id, url}
+   *   {status: 'channel-error'}
+   */
+  async function submitForReview(buffer, author, source = 'discord') {
+    const validation = await validatePlate(buffer, {
+      fileName: `${author.discordId}.buildplate`,
+      maxBytes: config.maxFileBytes,
+    });
+    if (!validation.ok) {
+      return validation.code === PlateRejectReason.TOO_LARGE
+        ? { status: 'too-big' }
+        : { status: 'invalid', message: validation.message };
+    }
+
+    // Duplicate prevention (shared spec: identity is the CONTENT, never
+    // the file name): one fingerprint of the submitted bytes, checked
+    // against the submissions awaiting review and the published catalog.
+    // A byte-identical plate never reaches review twice.
+    const contentSha = sha256Hex(buffer);
+    for (const awaiting of pending.values()) {
+      if (awaiting.contentSha === contentSha) {
+        return { status: 'duplicate-pending' };
+      }
+    }
+    // A failing catalog read must never eat a valid submission: the
+    // duplicate check degrades to a warning and the plate still goes to
+    // review (approving talks to the same GitHub anyway).
+    let duplicate = null;
+    try {
+      duplicate = await storage.findDuplicate(contentSha, buffer.length);
+    } catch (error) {
+      console.warn(`[bot] Duplicate check failed, continuing without it (${error.message}).`);
+    }
+    if (duplicate !== null) {
+      return { status: 'duplicate', name: duplicate.name, id: duplicate.id, url: `${config.siteBase}community.html#${duplicate.id}` };
+    }
+
+    const channel = await privateChannel();
+    if (channel === null) {
+      return { status: 'channel-error' };
+    }
+
+    const meta = {
+      name: validation.name,
+      type: validation.metadata.type,
+      description: validation.metadata.description,
+      tags: validation.metadata.tags,
+      price: validation.metadata.price,
+    };
+
+    // The preview upload the embed references (attachment://preview.png
+    // in reviewEmbed) — one upload, one picture, inside the embed.
+    const files =
+      validation.preview === null ? [] : [new AttachmentBuilder(validation.preview).setName('preview.png')];
+    const review = await channel.send({
+      embeds: [
+        reviewEmbed({
+          name: validation.name,
+          meta,
+          authorId: author.discordId,
+          authorName: author.name,
+          sizeBytes: validation.sizeBytes,
+          preview: validation.preview,
+          via: source === 'web' ? 'website' : null,
+        }),
+      ],
+      components: [reviewButtons()],
+      files,
+    });
+
+    pending.set(review.id, {
+      plateBuffer: buffer,
+      preview: validation.preview,
+      contentSha,
+      meta,
+      authorId: author.discordId,
+      author,
+    });
+    return { status: 'awaiting', name: validation.name };
+  }
+
   client.on(Events.MessageCreate, async (message) => {
     try {
       if (message.author.bot) return;
@@ -987,89 +1177,27 @@ export async function startBot(config = loadConfig()) {
       }
       const buffer = Buffer.from(await response.arrayBuffer());
 
-      const validation = await validatePlate(buffer, {
-        fileName: attachment.name,
-        maxBytes: config.maxFileBytes,
-      });
-      if (!validation.ok) {
-        await message.reply(validation.message);
-        return;
-      }
-
-      // Duplicate prevention (shared spec: identity is the CONTENT, never
-      // the file name): one fingerprint of the submitted bytes, checked
-      // against the submissions awaiting review and the published catalog.
-      // A byte-identical plate never reaches review twice.
-      const contentSha = sha256Hex(buffer);
-      for (const awaiting of pending.values()) {
-        if (awaiting.contentSha === contentSha) {
-          await message.reply(REPLY_DUPLICATE_PENDING);
-          return;
-        }
-      }
-      // A failing catalog read must never eat a valid submission: the
-      // duplicate check degrades to a warning and the plate still goes to
-      // review (approving talks to the same GitHub anyway).
-      let duplicate = null;
-      try {
-        duplicate = await storage.findDuplicate(contentSha, buffer.length);
-      } catch (error) {
-        console.warn(`[bot] Duplicate check failed, continuing without it (${error.message}).`);
-      }
-      if (duplicate !== null) {
-        await message.reply(buildDuplicateReply(duplicate.name, duplicate.id, config.siteBase));
-        return;
-      }
-
-      await message.reply(`Awaiting approval… "${validation.name}"`);
-
-      const authorName = member?.displayName ?? message.author.username;
       const author = {
-        name: authorName,
+        name: member?.displayName ?? message.author.username,
         discordId: message.author.id,
         avatarUrl: message.author.displayAvatarURL({ extension: 'png', size: 128 }),
       };
-      const meta = {
-        name: validation.name,
-        type: validation.metadata.type,
-        description: validation.metadata.description,
-        tags: validation.metadata.tags,
-        price: validation.metadata.price,
-      };
 
-      const privateChannel = await client.channels.fetch(config.privateChannelId);
-      if (privateChannel === null || !privateChannel.isTextBased()) {
-        console.error('[bot] PRIVATE_CHANNEL_ID is not a text channel — cannot post the review.');
-        return;
-      }
-
-      // The preview upload the embed references (attachment://preview.png
-      // in reviewEmbed) — one upload, one picture, inside the embed.
-      const files =
-        validation.preview === null ? [] : [new AttachmentBuilder(validation.preview).setName('preview.png')];
-      const review = await privateChannel.send({
-        embeds: [
-          reviewEmbed({
-            name: validation.name,
-            meta,
-            authorId: message.author.id,
-            authorName,
-            sizeBytes: validation.sizeBytes,
-            preview: validation.preview,
-          }),
-        ],
-        components: [reviewButtons()],
-        files,
-      });
-
-      pending.set(review.id, {
-        plateBuffer: buffer,
-        preview: validation.preview,
-        contentSha,
-        meta,
-        authorId: message.author.id,
-        author,
-      });
+      // The shared pipeline (validation, duplicates, review post) — the very
+      // same flow the website's upload button goes through, only the reply
+      // texts differ.
+      const result = await submitForReview(buffer, author, 'discord');
+      if (result.status === 'awaiting') {
+        await message.reply(`Awaiting approval… "${result.name}"`);
+      } else if (result.status === 'too-big') {
+        await message.reply(REPLY_TOO_BIG);
+      } else if (result.status === 'invalid') {
+        await message.reply(result.message);
+      } else if (result.status === 'duplicate-pending') {
+        await message.reply(REPLY_DUPLICATE_PENDING);
+      } else if (result.status === 'duplicate') {
+        await message.reply(buildDuplicateReply(result.name, result.id, config.siteBase));
+      } // channel-error: already logged by the pipeline itself.
     } catch (error) {
       console.error('[bot] Failed to process a submission:', error);
     }
@@ -1089,6 +1217,13 @@ export async function startBot(config = loadConfig()) {
         return;
       }
       if (interaction.isButton()) {
+        // The Delete button of a website-comment moderation post. Curator
+        // gate inside the handler, like every destructive action.
+        const commentParts = parsePrefixedId(interaction.customId, COMMENT_DELETE_PREFIX);
+        if (commentParts !== null && commentParts.length === 1 && /^\d+$/.test(commentParts[0])) {
+          await handleCommentDelete(interaction, Number(commentParts[0]));
+          return;
+        }
         // The confirm/cancel pair of a pending removal first — their
         // customIds never share a prefix with the plain row buttons
         // ("remove-confirm:" / "remove-cancel" vs "remove:"), but explicit
