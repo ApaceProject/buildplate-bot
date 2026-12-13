@@ -26,6 +26,8 @@ import {
   buildRemoveConfirmText,
   buildServeFileText,
   buildRemovingText,
+  parseCommitPayload,
+  buildVersionText,
   parsePlateCommand,
   parsePrefixedId,
   plateButtons,
@@ -218,14 +220,68 @@ test('plateServeEmbed degrades gracefully on missing fields', () => {
 
 // ----------------------------------------------- the /buildplate slash command
 
-test('the slash command is /buildplate with one required code option', () => {
-  assert.equal(SLASH_COMMANDS.length, 1);
-  const command = SLASH_COMMANDS[0].toJSON();
-  assert.equal(command.name, 'buildplate');
-  assert.equal(command.description, 'Show a community buildplate from the catalog');
-  assert.equal(command.options.length, 1);
-  assert.equal(command.options[0].name, 'code');
-  assert.equal(command.options[0].required, true);
+test('the slash commands are /buildplate (code option) and /version (no options)', () => {
+  assert.equal(SLASH_COMMANDS.length, 2);
+  const [buildplate, version] = SLASH_COMMANDS.map((command) => command.toJSON());
+
+  assert.equal(buildplate.name, 'buildplate');
+  assert.equal(buildplate.description, 'Show a community buildplate from the catalog');
+  assert.equal(buildplate.options.length, 1);
+  assert.equal(buildplate.options[0].name, 'code');
+  assert.equal(buildplate.options[0].required, true);
+
+  assert.equal(version.name, 'version');
+  assert.equal(version.description, 'Show which build of the bot is running');
+  assert.deepEqual(version.options, []); // nothing to configure
+});
+
+test('parseCommitPayload reads sha, message line, author and commit time', () => {
+  const build = parseCommitPayload({
+    sha: 'a3796ae123456789012345678901234567890123',
+    commit: {
+      message: 'fix(bot): Get file answers with the file alone\n\nlonger body',
+      author: { name: 'KotPasztet' },
+      committer: { date: '2026-12-13T15:04:05Z' },
+    },
+  });
+
+  assert.equal(build.sha, 'a3796ae123456789012345678901234567890123');
+  assert.equal(build.message, 'fix(bot): Get file answers with the file alone'); // first line only
+  assert.equal(build.authorName, 'KotPasztet');
+  assert.equal(build.committedAtMs, Date.parse('2026-12-13T15:04:05Z'));
+});
+
+test('parseCommitPayload degrades to null on unusable payloads', () => {
+  assert.equal(parseCommitPayload(null), null);
+  assert.equal(parseCommitPayload('nope'), null);
+  assert.equal(parseCommitPayload({}), null); // no sha
+  assert.equal(parseCommitPayload({ sha: 'abc' }), null); // no commit time
+  assert.equal(
+    parseCommitPayload({ sha: 'abc', commit: { committer: { date: 'garbage' } } }),
+    null
+  );
+});
+
+test('buildVersionText carries the short sha, the message and Discord timestamp tags', () => {
+  const committedMs = Date.parse('2026-12-13T15:04:05Z');
+  const startedMs = Date.parse('2026-12-13T16:00:00Z');
+  const text = buildVersionText(
+    { sha: 'a3796ae123456789012345678901234567890123', message: 'fix(bot): Get file answers with the file alone', authorName: 'KotPasztet', committedAtMs: committedMs },
+    startedMs
+  );
+
+  assert.match(text, /Running commit `a3796ae1`/);
+  assert.match(text, /— "fix\(bot\): Get file answers with the file alone"/);
+  assert.match(text, /by KotPasztet/);
+  assert.match(text, new RegExp(`committed <t:${Math.floor(committedMs / 1000)}:f> \\(<t:${Math.floor(committedMs / 1000)}:R>\\)`));
+  assert.match(text, new RegExp(`Up since <t:${Math.floor(startedMs / 1000)}:f> \\(<t:${Math.floor(startedMs / 1000)}:R>\\)`));
+});
+
+test('buildVersionText says the build is unknown instead of guessing', () => {
+  const text = buildVersionText(null, Date.parse('2026-12-13T16:00:00Z'));
+  assert.match(text, /Unknown build/);
+  assert.doesNotMatch(text, /Running commit/);
+  assert.match(text, /Up since <t:\d+:f>/);
 });
 
 test('parsePrefixedId splits prefixed customIds and refuses everything else', () => {

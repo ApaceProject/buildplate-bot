@@ -55,6 +55,12 @@
 //      and the catalog entry, and marks the embed Removed. Commands are
 //      registered guild-scoped through the intake channel's guild
 //      (instant) on startup, globally as a fallback.
+//   8. `/version` — which build of this very bot runs: the main-branch
+//      commit the container was built from (sha, first message line,
+//      author) with Discord's own `<t:…>` timestamp tags, so every reader
+//      sees the commit time in their own timezone, plus the process
+//      uptime. The lookup hits the GitHub API once at startup and is
+//      cached — a commit cannot change without a redeploy.
 //
 // Storage: the public GitHub catalog repository (GITHUB_REPO, branch BRANCH)
 // via the REST Contents API — the repository is used exactly like a bucket
@@ -113,8 +119,18 @@ export function buildNotFoundReply(id) {
 
 // --------------------------------------------------------- slash commands
 
-/** Name of the one slash command: `/buildplate`. */
+/** Name of the one plate slash command: `/buildplate`. */
 export const SLASH_BUILDPLATE_NAME = 'buildplate';
+
+/** Name of the /version slash command: which build of the bot itself runs. */
+export const SLASH_VERSION_NAME = 'version';
+
+/**
+ * The bot's own repository — where /version reads the running commit from
+ * (the container is built from this repository's main branch). An env var
+ * override is unnecessary until the repository moves again.
+ */
+export const BOT_REPO = 'ApaceProject/buildplate-bot';
 
 /** CustomId prefixes/pieces of the /buildplate button row and its confirmations. */
 export const SERVE_CUSTOM_ID_PREFIX = 'serve:';
@@ -127,6 +143,7 @@ export const REMOVE_CANCEL_ID = 'remove-cancel';
  * intake channel's guild — the bot lives in exactly that one) with a global
  * fallback. `/buildplate code:<XXX-XXX>` is open to EVERYONE: the catalog is
  * public data. Only the Remove button below the reply is curator-gated.
+ * `/version` answers with the commit the deployed container was built from.
  */
 export const SLASH_COMMANDS = [
   new SlashCommandBuilder()
@@ -138,7 +155,67 @@ export const SLASH_COMMANDS = [
         .setDescription('The community code, e.g. 1BF-1H9')
         .setRequired(true)
     ),
+  new SlashCommandBuilder()
+    .setName(SLASH_VERSION_NAME)
+    .setDescription('Show which build of the bot is running'),
 ];
+
+/**
+ * Parses one commit out of the GitHub API (`GET /repos/<repo>/commits/<ref>`):
+ * the sha, the first line of the message, the author name and the commit
+ * time in epoch milliseconds. Defensive on every field — an unusable
+ * payload degrades to null, /version then falls back to uptime-only.
+ *
+ * @param {object | null} json the decoded API response body
+ * @returns {{sha: string, message: string | null, authorName: string | null, committedAtMs: number} | null}
+ */
+export function parseCommitPayload(json) {
+  if (json === null || typeof json !== 'object') return null;
+  const sha = typeof json.sha === 'string' && json.sha !== '' ? json.sha : null;
+  const commit = typeof json.commit === 'object' && json.commit !== null ? json.commit : {};
+  const message =
+    typeof commit.message === 'string' && commit.message !== '' ? commit.message.split('\n')[0] : null;
+  const authorName =
+    typeof commit.author === 'object' && commit.author !== null && typeof commit.author.name === 'string' &&
+      commit.author.name !== ''
+      ? commit.author.name
+      : null;
+  const committedAtMs =
+    typeof commit.committer === 'object' && commit.committer !== null && typeof commit.committer.date === 'string'
+      ? Date.parse(commit.committer.date)
+      : NaN;
+  if (sha === null || !Number.isFinite(committedAtMs)) return null;
+  return { sha, message, authorName, committedAtMs };
+}
+
+/**
+ * The /version reply: which commit the running code came from and when it
+ * was committed, plus how long the process has been up. Discord renders
+ * `<t:…:f>` in every reader's own timezone and `<t:…:R>` as "3 hours ago" —
+ * no timezone math happens server-side.
+ *
+ * @param {{sha: string, message: string | null, authorName: string | null, committedAtMs: number} | null} build
+ *   the cached commit the deployment was built from, or null when GitHub
+ *   could not be reached (the reply then says so instead of guessing)
+ * @param {number} startedAtMs epoch ms the bot process started at
+ */
+export function buildVersionText(build, startedAtMs) {
+  const lines = [];
+  if (build === null) {
+    lines.push('Unknown build — GitHub could not be reached, so I cannot say which commit I run.');
+  } else {
+    const committed = Math.floor(build.committedAtMs / 1000);
+    const head = [`Running commit \`${build.sha.slice(0, 8)}\``];
+    if (build.message !== null) head.push(`— "${build.message}"`);
+    if (build.authorName !== null) head.push(`by ${build.authorName}`);
+    lines.push(`${head.join(' ')}, committed <t:${committed}:f> (<t:${committed}:R>).`);
+  }
+  if (Number.isFinite(startedAtMs)) {
+    const started = Math.floor(startedAtMs / 1000);
+    lines.push(`Up since <t:${started}:f> (<t:${started}:R>).`);
+  }
+  return lines.join('\n');
+}
 
 /** /buildplate with an argument that is not a community code at all. */
 export const REPLY_SLASH_BAD_CODE =
@@ -485,6 +562,9 @@ const COLORS = {
  */
 export async function startBot(config = loadConfig()) {
   const storage = createStorage(config);
+  // For /version — when this very process started (also the earliest the
+  // cached build below could have been read).
+  const startedAtMs = Date.now();
   // Pending submissions, keyed by the review message id in the private
   // channel: plate bytes + everything needed to publish and DM later.
   const pending = new Map();
@@ -556,6 +636,9 @@ export async function startBot(config = loadConfig()) {
   client.once(Events.ClientReady, async (ready) => {
     console.log(`[bot] Logged in as ${ready.user.tag} (catalog repo ${storage.repo}, branch ${storage.branch}).`);
     console.log(`[bot] Watching intake channel ${config.publicChannelId}; review channel ${config.privateChannelId} (curator role ${config.allowedRoleId}).`);
+    // Fire and forget: /version only needs the answer by the first time
+    // someone types it, not at login (refreshBotBuild never throws).
+    void refreshBotBuild();
     try {
       await registerSlashCommands(ready, config);
     } catch (error) {
@@ -563,6 +646,35 @@ export async function startBot(config = loadConfig()) {
       console.error('[bot] Slash command registration failed:', error);
     }
   });
+
+  // --- /version: which commit this very bot runs -------------------------
+  // The container is built from the repository's main branch (the Dockerfile
+  // copies src/ with no git metadata), so the deployed commit is main's HEAD
+  // at build time. One lookup when the client is ready, then cached — a
+  // commit cannot change without a redeploy, so /version stays free even if
+  // GitHub hiccups afterwards.
+  let botBuild = null;
+
+  async function refreshBotBuild() {
+    const headers = { 'User-Agent': 'buildplate-bot', Accept: 'application/vnd.github+json' };
+    if (typeof config.githubToken === 'string' && config.githubToken !== '') {
+      headers.Authorization = `Bearer ${config.githubToken}`;
+    }
+    try {
+      const response = await fetch(`https://api.github.com/repos/${BOT_REPO}/commits/main`, { headers });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      botBuild = parseCommitPayload(await response.json());
+    } catch (error) {
+      console.warn(`[bot] The commit lookup for /version failed (${error.message}).`);
+    }
+  }
+
+  /** /version — the cached build above, answered instantly. */
+  async function handleVersionCommand(interaction) {
+    // One lazy retry: the startup lookup may simply have raced a hiccup.
+    if (botBuild === null) await refreshBotBuild();
+    await interaction.reply(buildVersionText(botBuild, startedAtMs));
+  }
 
   /**
    * Downloads one entry's thumbnail (its raw URL), or null when the entry
@@ -967,7 +1079,11 @@ export async function startBot(config = loadConfig()) {
     try {
       if (interaction.inGuild() !== true) return;
 
-      // --- /buildplate and its button row -------------------------------
+      // --- /buildplate, /version and their buttons ----------------------
+      if (interaction.isChatInputCommand() && interaction.commandName === SLASH_VERSION_NAME) {
+        await handleVersionCommand(interaction);
+        return;
+      }
       if (interaction.isChatInputCommand() && interaction.commandName === SLASH_BUILDPLATE_NAME) {
         await handleBuildplateCommand(interaction);
         return;
