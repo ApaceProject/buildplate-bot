@@ -1079,7 +1079,16 @@ export function createApiServer({ webConfig, store, storage, clientId, hooks, de
       }
 
       if (req.method === 'GET' && url.pathname === '/api/health') {
-        sendJson(res, 200, { ok: true, apiVersion: API_VERSION, login: loginEnabled, loginMissing }, corsOrigin(req));
+        sendJson(res, 200, {
+          ok: true,
+          apiVersion: API_VERSION,
+          login: loginEnabled,
+          loginMissing,
+          // True = the session secret was NOT set in the environment: every
+          // restart of the bot invalidates ALL issued login tokens (the
+          // "logged out after a redeploy" symptom). Set SESSION_SECRET.
+          ephemeralSessions: webConfig.sessionSecretEphemeral,
+        }, corsOrigin(req));
         return;
       }
 
