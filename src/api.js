@@ -268,7 +268,7 @@ export function createApiServer({ webConfig, store, storage, clientId, hooks, de
     }
     res.writeHead(204, {
       'Access-Control-Allow-Origin': origin,
-      'Access-Control-Allow-Methods': 'GET, POST, PUT, OPTIONS',
+      'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
       'Access-Control-Allow-Headers': 'Authorization, Content-Type, X-Device-Key',
       'Access-Control-Max-Age': '86400',
     });
