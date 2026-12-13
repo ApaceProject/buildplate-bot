@@ -213,8 +213,16 @@ PUT  /api/profile                 upsert own record (login)
 GET  /api/plates/<ID>/comments   public, oldest first
 POST /api/plates/<ID>/comments   write (login) — every comment is posted to
                                   the private channel with a Delete button
-POST /api/submit                 raw .buildplate bytes (login) -> the SAME
-                                  review pipeline as a Discord submission
+POST /api/plates/<ID>/report    post-moderation: the report lands in the
+                                  curators' channel and the admin panel
+PUT  /api/plates/<ID>            edit name/description/tags/price (author
+                                  or admin) — file AND index entry
+POST /api/plates/<ID>/file      replace the plate file (author or admin)
+POST /api/plates/<ID>/thumbnail replace the thumbnail PNG (author or admin)
+POST /api/submit                 raw .buildplate bytes (login) -> PUBLISHED
+                                  DIRECTLY (reports can pull it later)
+GET/POST /api/admin/reports      the open report queue (admin)
+POST /api/admin/users/...       restrictions and roles (admin)
 ```
 
 Web uploads reuse the exact intake pipeline (`submitForReview` in src/bot.js):

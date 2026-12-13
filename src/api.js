@@ -228,7 +228,6 @@ export function createApiServer({ webConfig, store, storage, clientId, hooks, de
   const importLimiter = createRateLimiter({ max: 60, windowMs: 60_000 });
   const commentLimiter = createRateLimiter({ max: 10, windowMs: 60_000 });
   const submitLimiter = createRateLimiter({ max: 5, windowMs: 60_000 });
-  const forumLimiter = createRateLimiter({ max: 3, windowMs: 60_000 });
 
   // What login needs and does not have — shown by /api/health so a
   // half-configured deployment names its missing pieces itself.
@@ -800,131 +799,6 @@ export function createApiServer({ webConfig, store, storage, clientId, hooks, de
     sendJson(res, 200, { status: 'replaced' }, origin);
   }
 
-  /* ----------------------- the forum ----------------------- */
-
-  /**
-   * /api/forum/posts: public feed (GET), new post (POST, login). /api/forum/
-   * posts/<id>: one post with its comments (GET), comments (POST), delete
-   * (POST .../delete, author or admin).
-   */
-  async function handleForum(req, res, url, segments) {
-    const origin = corsOrigin(req);
-
-    if (req.method === 'GET' && segments.length === 3) {
-      const limit = Number.parseInt(url.searchParams.get('limit') ?? '25', 10);
-      const offset = Number.parseInt(url.searchParams.get('offset') ?? '0', 10);
-      sendJson(
-        res,
-        200,
-        { posts: store.listForumPosts(Number.isFinite(limit) ? limit : 25, Number.isFinite(offset) ? offset : 0) },
-        origin
-      );
-      return;
-    }
-
-    if (req.method === 'POST' && segments.length === 3) {
-      const account = accountOf(req);
-      if (account === null) {
-        sendJson(res, 401, { error: 'Sign in with Discord to post.' }, origin);
-        return;
-      }
-      const denial = writeDenial(account.user, 'upload');
-      if (denial !== null) {
-        sendJson(res, 403, denial, origin);
-        return;
-      }
-      if (!forumLimiter(account.identity.id)) {
-        sendJson(res, 429, { error: 'Too many posts — wait a minute.' }, origin);
-        return;
-      }
-      const body = await readJsonBody(req);
-      const post = store.addForumPost(account.identity.id, account.identity.name, {
-        title: typeof body?.title === 'string' ? body.title : '',
-        body: typeof body?.body === 'string' ? body.body : '',
-        plateId: typeof body?.plateId === 'string' ? body.plateId : null,
-      });
-      if (post === null) {
-        sendJson(res, 400, { error: 'A post needs a title (1-100 chars) and a body (1-5000 chars).' }, origin);
-        return;
-      }
-      sendJson(res, 201, post, origin);
-      return;
-    }
-
-    if (segments.length === 4) {
-      const postId = Number.parseInt(segments[3], 10);
-      if (!Number.isInteger(postId)) {
-        sendJson(res, 404, { error: 'Not found.' }, origin);
-        return;
-      }
-      const post = store.getForumPost(postId);
-      if (post === null) {
-        sendJson(res, 404, { error: 'No such post.' }, origin);
-        return;
-      }
-
-      if (req.method === 'GET') {
-        sendJson(res, 200, { post, comments: store.listForumComments(postId) }, origin);
-        return;
-      }
-
-      if (req.method === 'POST' && segments[4] === undefined) {
-        // POST /api/forum/posts/<id> is the comments endpoint.
-        const account = accountOf(req);
-        if (account === null) {
-          sendJson(res, 401, { error: 'Sign in with Discord to comment.' }, origin);
-          return;
-        }
-        const denial = writeDenial(account.user, 'comment');
-        if (denial !== null) {
-          sendJson(res, 403, denial, origin);
-          return;
-        }
-        if (!commentLimiter(account.identity.id)) {
-          sendJson(res, 429, { error: 'Too many comments — wait a minute.' }, origin);
-          return;
-        }
-        const body = await readJsonBody(req);
-        const comment = store.addForumComment(postId, account.identity.id, account.identity.name, typeof body?.body === 'string' ? body.body : '');
-        if (comment === null) {
-          sendJson(res, 400, { error: 'Comment must be 1-1000 characters.' }, origin);
-          return;
-        }
-        sendJson(res, 201, comment, origin);
-        return;
-      }
-    }
-
-    if (segments.length === 5 && segments[4] === 'delete' && req.method === 'POST') {
-      const postId = Number.parseInt(segments[3], 10);
-      if (!Number.isInteger(postId)) {
-        sendJson(res, 404, { error: 'Not found.' }, origin);
-        return;
-      }
-      const post = store.getForumPost(postId);
-      if (post === null) {
-        sendJson(res, 404, { error: 'No such post.' }, origin);
-        return;
-      }
-      const account = accountOf(req);
-      if (account === null) {
-        sendJson(res, 401, { error: 'Sign in first.' }, origin);
-        return;
-      }
-      const mayDelete = account.user.role === 'admin' || account.identity.id === OWNER_DISCORD_ID ||
-        post.discordId === account.identity.id;
-      if (!mayDelete) {
-        sendJson(res, 403, { error: 'Only the author or an admin may delete this post.' }, origin);
-        return;
-      }
-      store.deleteForumPost(postId);
-      sendJson(res, 200, { status: 'deleted' }, origin);
-      return;
-    }
-
-    sendJson(res, 404, { error: 'Not found.' }, origin);
-  }
-
   /* ----------------------- the admin panel ----------------------- */
 
   /**
@@ -1070,10 +944,6 @@ export function createApiServer({ webConfig, store, storage, clientId, hooks, de
       }
       if (req.method === 'PUT' && segments[0] === 'api' && segments[1] === 'plates' && segments.length === 3) {
         await handlePlateEdit(req, res, segments[2]);
-        return;
-      }
-      if (segments[0] === 'api' && segments[1] === 'forum' && segments[2] === 'posts') {
-        await handleForum(req, res, url, segments);
         return;
       }
       if (segments[0] === 'api' && segments[1] === 'admin') {

@@ -511,52 +511,6 @@ test('reports land, hit the moderation hook once, and resolve', async () => {
   ctx.server.close();
 });
 
-test('the forum serves the feed, posts, comments and author deletes', async () => {
-  const ctx = await startServer();
-  const token = tokenFor('123', 'Kot');
-  const other = tokenFor('456', 'Ala');
-  const adminToken = tokenFor(OWNER, 'Owner');
-
-  const feedBefore = await json(await fetch(`${ctx.base}/api/forum/posts`));
-  assert.deepEqual(feedBefore.posts, []);
-
-  const denied = await fetch(`${ctx.base}/api/forum/posts`, { method: 'POST', body: '{"title":"x"}' });
-  assert.equal(denied.status, 401);
-
-  const post = await fetch(`${ctx.base}/api/forum/posts`, {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', Origin: SITE },
-    body: JSON.stringify({ title: 'Behold my dirt house', body: 'Render attached.', plateId: 'DLY-0BN' }),
-  });
-  assert.equal(post.status, 201);
-  const postId = (await json(post)).id;
-
-  const comment = await fetch(`${ctx.base}/api/forum/posts/${postId}`, {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${other}`, 'Content-Type': 'application/json', Origin: SITE },
-    body: JSON.stringify({ body: 'Nice!' }),
-  });
-  assert.equal(comment.status, 201);
-
-  const thread = await json(await fetch(`${ctx.base}/api/forum/posts/${postId}`));
-  assert.equal(thread.post.title, 'Behold my dirt house');
-  assert.equal(thread.comments.length, 1);
-  assert.equal(thread.comments[0].authorName, 'Ala');
-
-  const foreignDelete = await fetch(`${ctx.base}/api/forum/posts/${postId}/delete`, {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${other}` },
-  });
-  assert.equal(foreignDelete.status, 403);
-
-  const ownDelete = await fetch(`${ctx.base}/api/forum/posts/${postId}/delete`, {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${token}` },
-  });
-  assert.equal(ownDelete.status, 200);
-  ctx.server.close();
-});
-
 test('admins appoint admins; the owner cannot be demoted', async () => {
   const ctx = await startServer();
   const adminToken = tokenFor(OWNER, 'Owner');

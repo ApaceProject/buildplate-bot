@@ -96,28 +96,6 @@ const SCHEMA = `
   );
   CREATE INDEX IF NOT EXISTS idx_reports_status ON reports(status, id);
 
-  -- The community forum: showcase posts, optionally linked to a plate.
-  CREATE TABLE IF NOT EXISTS forum_posts (
-    id          INTEGER PRIMARY KEY AUTOINCREMENT,
-    discord_id  TEXT NOT NULL,
-    author_name TEXT NOT NULL,
-    title       TEXT NOT NULL,
-    body        TEXT NOT NULL,
-    plate_id    TEXT,
-    created_at  INTEGER NOT NULL,
-    deleted_at  INTEGER
-  );
-  CREATE TABLE IF NOT EXISTS forum_post_comments (
-    id          INTEGER PRIMARY KEY AUTOINCREMENT,
-    post_id     INTEGER NOT NULL,
-    discord_id  TEXT NOT NULL,
-    author_name TEXT NOT NULL,
-    body        TEXT NOT NULL,
-    created_at  INTEGER NOT NULL,
-    deleted_at  INTEGER
-  );
-  CREATE INDEX IF NOT EXISTS idx_forum_post_comments ON forum_post_comments(post_id, id);
-
   -- The durable upload log behind the per-account rate limit (6 per 30 min).
   CREATE TABLE IF NOT EXISTS uploads (
     discord_id TEXT NOT NULL,
@@ -198,32 +176,6 @@ export function createWebStore(dbPath) {
     reportGet: db.prepare('SELECT * FROM reports WHERE id = ?'),
     reportResolve: db.prepare(
       "UPDATE reports SET status = ?, handled_by = ?, handled_at = ? WHERE id = ? AND status = 'open'"
-    ),
-
-    forumPostAdd: db.prepare(
-      'INSERT INTO forum_posts (discord_id, author_name, title, body, plate_id, created_at) VALUES (?, ?, ?, ?, ?, ?)'
-    ),
-    forumPostsList: db.prepare(
-      'SELECT id, discord_id, author_name, title, body, plate_id, created_at FROM forum_posts ' +
-        'WHERE deleted_at IS NULL ORDER BY id DESC LIMIT ? OFFSET ?'
-    ),
-    forumPostGet: db.prepare(
-      'SELECT id, discord_id, author_name, title, body, plate_id, created_at FROM forum_posts WHERE id = ? AND deleted_at IS NULL'
-    ),
-    forumPostSoftDelete: db.prepare('UPDATE forum_posts SET deleted_at = ? WHERE id = ? AND deleted_at IS NULL'),
-
-    forumCommentAdd: db.prepare(
-      'INSERT INTO forum_post_comments (post_id, discord_id, author_name, body, created_at) VALUES (?, ?, ?, ?, ?)'
-    ),
-    forumCommentsList: db.prepare(
-      'SELECT id, post_id, discord_id, author_name, body, created_at FROM forum_post_comments ' +
-        'WHERE post_id = ? AND deleted_at IS NULL ORDER BY id ASC'
-    ),
-    forumCommentGet: db.prepare(
-      'SELECT id, post_id, discord_id, author_name, body, created_at FROM forum_post_comments WHERE id = ? AND deleted_at IS NULL'
-    ),
-    forumCommentSoftDelete: db.prepare(
-      'UPDATE forum_post_comments SET deleted_at = ? WHERE id = ? AND deleted_at IS NULL'
     ),
 
     uploadAdd: db.prepare('INSERT INTO uploads (discord_id, created_at) VALUES (?, ?)'),
@@ -519,92 +471,6 @@ export function createWebStore(dbPath) {
     return stmts.reportResolve.run(status === 'removed' ? 'removed' : 'dismissed', handledBy, Date.now(), id).changes > 0;
   }
 
-  /* ----------------------- the forum ----------------------- */
-
-  const FORUM_TITLE_MAX = 100;
-  const FORUM_BODY_MAX = 5000;
-
-  function addForumPost(discordId, authorName, { title, body, plateId = null }) {
-    if (typeof discordId !== 'string' || discordId === '') return null;
-    const titleText = typeof title === 'string' ? title.trim() : '';
-    const bodyText = typeof body === 'string' ? body.trim() : '';
-    if (titleText.length < 1 || titleText.length > FORUM_TITLE_MAX) return null;
-    if (bodyText.length < 1 || bodyText.length > FORUM_BODY_MAX) return null;
-    const linked = plateId === null || plateId === undefined ? null : validPlateId(plateId);
-    const name = (typeof authorName === 'string' && authorName !== '' ? authorName : 'unknown').slice(0, 64);
-    const result = stmts.forumPostAdd.run(discordId, name, titleText, bodyText, linked, Date.now());
-    return getForumPost(Number(result.lastInsertRowid));
-  }
-
-  function getForumPost(id) {
-    const row = stmts.forumPostGet.get(id);
-    if (row === undefined) return null;
-    return {
-      id: row.id,
-      discordId: row.discord_id,
-      authorName: row.author_name,
-      title: row.title,
-      body: row.body,
-      plateId: row.plate_id,
-      createdAt: row.created_at,
-    };
-  }
-
-  function listForumPosts(limit = 25, offset = 0) {
-    return stmts.forumPostsList
-      .all(Math.min(Math.max(1, limit), 50), Math.max(0, offset))
-      .map((row) => ({
-        id: row.id,
-        discordId: row.discord_id,
-        authorName: row.author_name,
-        title: row.title,
-        body: row.body,
-        plateId: row.plate_id,
-        createdAt: row.created_at,
-      }));
-  }
-
-  function deleteForumPost(id) {
-    return stmts.forumPostSoftDelete.run(Date.now(), id).changes > 0;
-  }
-
-  function addForumComment(postId, discordId, authorName, body) {
-    if (stmts.forumPostGet.get(postId) === undefined) return null;
-    const text = typeof body === 'string' ? body.trim() : '';
-    if (text.length < 1 || text.length > COMMENT_MAX_CHARS) return null;
-    const name = (typeof authorName === 'string' && authorName !== '' ? authorName : 'unknown').slice(0, 64);
-    const result = stmts.forumCommentAdd.run(postId, discordId, name, text, Date.now());
-    return getForumComment(Number(result.lastInsertRowid));
-  }
-
-  function getForumComment(id) {
-    const row = stmts.forumCommentGet.get(id);
-    if (row === undefined) return null;
-    return {
-      id: row.id,
-      postId: row.post_id,
-      discordId: row.discord_id,
-      authorName: row.author_name,
-      body: row.body,
-      createdAt: row.created_at,
-    };
-  }
-
-  function listForumComments(postId) {
-    return stmts.forumCommentsList.all(postId).map((row) => ({
-      id: row.id,
-      postId: row.post_id,
-      discordId: row.discord_id,
-      authorName: row.author_name,
-      body: row.body,
-      createdAt: row.created_at,
-    }));
-  }
-
-  function deleteForumComment(id) {
-    return stmts.forumCommentSoftDelete.run(Date.now(), id).changes > 0;
-  }
-
   /* ------------------ the durable upload log ------------------ */
 
   function recordUpload(discordId) {
@@ -637,14 +503,6 @@ export function createWebStore(dbPath) {
     getReport,
     openReports,
     resolveReport,
-    addForumPost,
-    getForumPost,
-    listForumPosts,
-    deleteForumPost,
-    addForumComment,
-    getForumComment,
-    listForumComments,
-    deleteForumComment,
     recordUpload,
     countRecentUploads,
     close: () => db.close(),

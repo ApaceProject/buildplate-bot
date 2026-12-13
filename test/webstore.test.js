@@ -165,26 +165,6 @@ test('reports: one open per reporter per plate, resolvable once', () => {
   assert.equal(store.openReports().length, 1);
 });
 
-test('the forum: posts with comments, soft deletes, one-open-post rules', () => {
-  const store = freshStore();
-  const post = store.addForumPost('123', 'Kot', { title: 'My dirt house', body: 'Behold.', plateId: 'dly0bn' });
-  assert.equal(post.plateId, 'DLY-0BN'); // linked plate id normalizes
-  assert.equal(store.addForumPost('123', 'Kot', { title: '', body: 'x' }), null);
-  assert.equal(store.addForumPost('123', 'Kot', { title: 'x', body: '' }), null);
-
-  const comment = store.addForumComment(post.id, '456', 'Ala', 'Nice!');
-  assert.equal(comment.postId, post.id);
-  assert.equal(store.addForumComment(9999, '456', 'Ala', 'x'), null); // no such post
-  assert.equal(store.addForumComment(post.id, '456', 'Ala', ''), null);
-
-  assert.equal(store.listForumPosts().length, 1);
-  assert.equal(store.listForumComments(post.id).length, 1);
-
-  assert.equal(store.deleteForumPost(post.id), true);
-  assert.equal(store.listForumPosts().length, 0);
-  assert.equal(store.deleteForumPost(post.id), false);
-});
-
 test('the durable upload log counts the window', () => {
   const store = freshStore();
   store.recordUpload('123');
