@@ -113,3 +113,10 @@ test('plate ids normalize: lowercase and undashed forms hit the same record', ()
   store.toggleFire('dly0bn', 'device-1');
   assert.equal(store.statsFor(['DLY-0BN'])['DLY-0BN'].fire, 1);
 });
+
+test('an unwritable database path falls back to :memory: instead of dying', () => {
+  const store = createWebStore('/proc/definitely-not-writable/community.db');
+  const result = store.toggleFire('DLY-0BN', 'device-1');
+  assert.equal(result.fired, true);
+  assert.equal(result.count, 1);
+});

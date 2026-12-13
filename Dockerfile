@@ -16,8 +16,17 @@ RUN npm ci --omit=dev && npm cache clean --force
 COPY src ./src
 COPY scripts ./scripts
 
+# The SQLite home: node-owned BEFORE the VOLUME declaration, so fresh named
+# volumes inherit this directory's ownership and the unprivileged user below
+# can write its database.
+RUN mkdir -p /data && chown node:node /data
+
 # The community website API (default port 3000, override with API_PORT).
 # The SQLite database lives at /data/community.db — mount a volume there.
+# /data is created node-owned so a FRESH named volume inherits the image
+# directory's ownership (docker copies it on first mount); bind mounts need
+# the host path writable by the container user, or the store falls back to
+# :memory: (src/webstore.js) with a loud error in the logs.
 EXPOSE 3000
 VOLUME ["/data"]
 

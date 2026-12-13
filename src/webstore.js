@@ -74,10 +74,26 @@ const SCHEMA = `
 /**
  * Creates the web store. `dbPath` is a file path or ':memory:' (tests).
  *
+ * A database file the container user cannot write (a root-owned volume
+ * mount is the classic one) must never kill the whole bot: the open falls
+ * back to :memory: with a loud error, so the Discord side and the API stay
+ * alive and only the persistence is lost until the volume is fixed.
+ *
  * @param {string} dbPath
  */
 export function createWebStore(dbPath) {
-  const db = new DatabaseSync(dbPath);
+  let db;
+  try {
+    db = new DatabaseSync(dbPath);
+  } catch (error) {
+    console.error(
+      `[webstore] Cannot open the SQLite database at '${dbPath}' (${error.message}) — ` +
+        'falling back to :memory:. Fire/trophy reactions, download counters, profiles and ' +
+        'comments will NOT survive a restart. Give the container user write access to the volume ' +
+        'directory (chown on the host path, or recreate the volume so it inherits the image ownership).'
+    );
+    db = new DatabaseSync(':memory:');
+  }
   db.exec(SCHEMA);
 
   const stmts = {
