@@ -604,3 +604,35 @@ test('profile comments: public to read, login to write, hook fires', async () =>
   assert.equal(again.comments.length, 1);
   ctx.server.close();
 });
+
+test('a report on a plate that does not exist never reaches the store', async () => {
+  const hooked = [];
+  const ctx = await startServer({
+    hooks: { onReport: async (r) => hooked.push(r) },
+  });
+  const token = tokenFor('123', 'Kot');
+  const ghost = await fetch(`${ctx.base}/api/plates/GGG-999/report`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', Origin: SITE },
+    body: JSON.stringify({ reason: 'junk' }),
+  });
+  assert.equal(ghost.status, 404);
+  assert.equal(hooked.length, 0); // no review-channel spam for phantom codes
+  ctx.server.close();
+});
+
+test('trophy spam is throttled', async () => {
+  const ctx = await startServer();
+  const token = tokenFor('123', 'Kot');
+  let last = 0;
+  for (let i = 0; i <= 60; i++) {
+    const response = await fetch(`${ctx.base}/api/plates/DLY-0BN/trophy`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    last = response.status;
+    if (last === 429) break;
+  }
+  assert.equal(last, 429); // the 61st tap inside a minute is refused
+  ctx.server.close();
+});

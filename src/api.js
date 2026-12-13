@@ -228,6 +228,8 @@ export function createApiServer({ webConfig, store, storage, clientId, hooks, de
   const importLimiter = createRateLimiter({ max: 60, windowMs: 60_000 });
   const commentLimiter = createRateLimiter({ max: 10, windowMs: 60_000 });
   const submitLimiter = createRateLimiter({ max: 5, windowMs: 60_000 });
+  const reportLimiter = createRateLimiter({ max: 10, windowMs: 60_000 });
+  const editLimiter = createRateLimiter({ max: 10, windowMs: 60_000 });
 
   // What login needs and does not have — shown by /api/health so a
   // half-configured deployment names its missing pieces itself.
@@ -365,6 +367,10 @@ export function createApiServer({ webConfig, store, storage, clientId, hooks, de
       const denial = writeDenial(account.user, null);
       if (denial !== null) {
         sendJson(res, 403, denial, origin);
+        return;
+      }
+      if (!fireLimiter(account.identity.id)) {
+        sendJson(res, 429, { error: 'Too many reactions — cool down a minute.' }, origin);
         return;
       }
       const result = store.toggleTrophy(plateId, account.identity.id);
@@ -659,6 +665,22 @@ export function createApiServer({ webConfig, store, storage, clientId, hooks, de
       sendJson(res, 403, denial, origin);
       return;
     }
+    // A report on a plate that does not exist is junk at best and a
+    // review-channel spam vector at worst — the catalog answers first.
+    let reportedEntry = null;
+    try {
+      reportedEntry = await storage.findEntryById(plateId);
+    } catch {
+      reportedEntry = null;
+    }
+    if (reportedEntry === null) {
+      sendJson(res, 404, { error: 'No such buildplate.' }, origin);
+      return;
+    }
+    if (!reportLimiter(account.identity.id)) {
+      sendJson(res, 429, { error: 'Too many reports — cool down a minute.' }, origin);
+      return;
+    }
     const body = await readJsonBody(req);
     const report = store.addReport(plateId, account.identity.id, typeof body?.reason === 'string' ? body.reason : null);
     if (report === null) {
@@ -705,6 +727,10 @@ export function createApiServer({ webConfig, store, storage, clientId, hooks, de
     }
     if (!(await canEditPlate(entry, account))) {
       sendJson(res, 403, { error: 'Only the author or an admin may edit this buildplate.' }, origin);
+      return;
+    }
+    if (!editLimiter(account.identity.id)) {
+      sendJson(res, 429, { error: 'Too many edits — cool down a minute.' }, origin);
       return;
     }
     const body = await readJsonBody(req);
