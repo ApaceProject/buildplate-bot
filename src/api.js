@@ -474,6 +474,49 @@ export function createApiServer({ webConfig, store, storage, clientId, hooks, de
   /** /api/profile[/<discordId>] */
   async function handleProfile(req, res, url, segments) {
     const origin = corsOrigin(req);
+
+    // The guestbook under someone's profile: public to read, login to
+    // write — a DIFFERENT thing from buildplate comments.
+    if (segments[3] === 'comments') {
+      const targetId = segments[2];
+      if (req.method === 'GET') {
+        sendJson(res, 200, { comments: store.listProfileComments(targetId) }, origin);
+        return;
+      }
+      if (req.method === 'POST') {
+        const account = accountOf(req);
+        if (account === null) {
+          sendJson(res, 401, { error: 'Sign in with Discord to comment.' }, origin);
+          return;
+        }
+        const denial = writeDenial(account.user, 'comment');
+        if (denial !== null) {
+          sendJson(res, 403, denial, origin);
+          return;
+        }
+        if (!commentLimiter(account.identity.id)) {
+          sendJson(res, 429, { error: 'Too many comments — cool down a minute.' }, origin);
+          return;
+        }
+        const body = await readJsonBody(req);
+        const comment = store.addProfileComment(targetId, {
+          discordId: account.identity.id,
+          authorName: account.identity.name,
+          body: typeof body?.body === 'string' ? body.body : '',
+        });
+        if (comment === null) {
+          sendJson(res, 400, { error: 'Comment must be 1-1000 characters.' }, origin);
+          return;
+        }
+        try {
+          await hooks.onProfileComment?.(comment);
+        } catch (error) {
+          console.warn(`[api] The profile comment moderation post failed (${error.message}).`);
+        }
+        sendJson(res, 201, comment, origin);
+        return;
+      }
+    }
     if (req.method === 'GET') {
       const identity = bearerIdentity(req, webConfig.sessionSecret);
       const requestedId = segments[2] ?? identity?.id;
@@ -504,6 +547,7 @@ export function createApiServer({ webConfig, store, storage, clientId, hooks, de
       sendJson(res, 200, { profile }, origin);
       return;
     }
+
     sendJson(res, 404, { error: 'Not found.' }, origin);
   }
 

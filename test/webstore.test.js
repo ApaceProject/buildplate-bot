@@ -172,3 +172,22 @@ test('the durable upload log counts the window', () => {
   assert.equal(store.countRecentUploads('123', 30 * 60 * 1000), 2);
   assert.equal(store.countRecentUploads('456', 30 * 60 * 1000), 0);
 });
+
+test('profile comments (the guestbook) are separate from plate comments', () => {
+  const store = freshStore();
+  const comment = store.addProfileComment('123456789012345678', {
+    discordId: '456',
+    authorName: 'Ala',
+    body: 'Great builder!',
+  });
+  assert.equal(comment.targetId, '123456789012345678');
+  assert.equal(store.listProfileComments('123456789012345678').length, 1);
+  assert.equal(store.listProfileComments('999').length, 0);
+  assert.equal(store.listComments('123456789012345678').length, 0); // NOT the plate guestbook
+
+  assert.equal(store.addProfileComment('junk', { discordId: '456', authorName: 'A', body: 'x' }), null);
+  assert.equal(store.addProfileComment('123', { discordId: '456', authorName: 'A', body: '' }), null);
+
+  assert.equal(store.deleteProfileComment(comment.id), true);
+  assert.equal(store.listProfileComments('123456789012345678').length, 0);
+});

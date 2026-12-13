@@ -155,6 +155,9 @@ export const REPORT_DISMISS_PREFIX = 'report-dismiss:';
 export const REPORT_REMOVE_PREFIX = 'report-remove:';
 export const REPORT_RESTRICT_PREFIX = 'report-restrict:';
 
+/** Prefix of the Delete button under a PROFILE comment's moderation post. */
+export const PROFILE_COMMENT_DELETE_PREFIX = 'pcomment-del:';
+
 /**
  * The bot's slash commands, registered guild-scoped on startup (through the
  * intake channel's guild — the bot lives in exactly that one) with a global
@@ -704,6 +707,48 @@ export async function startBot(config = loadConfig()) {
     });
   }
 
+  /**
+   * Posts every new PROFILE comment (the guestbook under an author page)
+   * into the private review channel with a Delete button — same moderation
+   * as buildplate comments, separate content.
+   */
+  async function postProfileCommentForModeration(comment) {
+    const channel = await privateChannel();
+    if (channel === null) return;
+    await channel.send({
+      embeds: [
+        new EmbedBuilder()
+          .setColor(COLORS.pending)
+          .setTitle(`Profile comment on <@${comment.targetId}>`)
+          .setDescription(comment.body.slice(0, 4096))
+          .addFields({ name: 'Author', value: `<@${comment.discordId}>\n${comment.discordId}` })
+          .setFooter({ text: `Profile comment #${comment.id} · from the website · by ${comment.authorName}` }),
+      ],
+      components: [
+        new ActionRowBuilder().addComponents(
+          new ButtonBuilder()
+            .setCustomId(`${PROFILE_COMMENT_DELETE_PREFIX}${comment.id}`)
+            .setLabel('Delete comment')
+            .setStyle(ButtonStyle.Danger)
+        ),
+      ],
+    });
+  }
+
+  /** The Delete button under a profile-comment moderation post. */
+  async function handleProfileCommentDelete(interaction, commentId) {
+    if (!hasCuratorRole(interaction.member, config.allowedRoleId)) {
+      await interaction.reply({ content: 'Only curators can moderate comments.', ephemeral: true });
+      return;
+    }
+    await interaction.deferUpdate();
+    const deleted = webStore.deleteProfileComment(commentId);
+    await interaction.editReply({
+      content: deleted ? `Profile comment #${commentId} deleted.` : `Profile comment #${commentId} was already deleted.`,
+      components: [],
+    });
+  }
+
   /** The Delete button under a moderation post: curator-gated, instant. */
   async function handleCommentDelete(interaction, commentId) {
     if (!hasCuratorRole(interaction.member, config.allowedRoleId)) {
@@ -783,6 +828,7 @@ export async function startBot(config = loadConfig()) {
           removePlate: (plateId) => storage.remove(plateId),
           onReport: postReportForReview,
           onComment: postCommentForModeration,
+          onProfileComment: postProfileCommentForModeration,
         },
       });
       server.listen(webConfig.port, '0.0.0.0', () => {
@@ -1446,6 +1492,12 @@ export async function startBot(config = loadConfig()) {
             await handleReportButton(interaction, Number(reportParts[0]), action);
             return;
           }
+        }
+        // The Delete button of a PROFILE comment's moderation post.
+        const pcommentParts = parsePrefixedId(interaction.customId, PROFILE_COMMENT_DELETE_PREFIX);
+        if (pcommentParts !== null && pcommentParts.length === 1 && /^\d+$/.test(pcommentParts[0])) {
+          await handleProfileCommentDelete(interaction, Number(pcommentParts[0]));
+          return;
         }
         // The Delete button of a website-comment moderation post. Curator
         // gate inside the handler, like every destructive action.

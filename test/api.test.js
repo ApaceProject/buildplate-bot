@@ -570,3 +570,37 @@ test('plate edits check the author, then reach the edit hook', async () => {
   assert.equal(edited[0].patch.description, 'A much nicer description.');
   ctx.server.close();
 });
+
+test('profile comments: public to read, login to write, hook fires', async () => {
+  const hooked = [];
+  const ctx = await startServer({
+    hooks: {
+      onProfileComment: async (comment) => hooked.push(comment),
+    },
+  });
+  const token = tokenFor('123', 'Kot');
+
+  const read = await json(await fetch(`${ctx.base}/api/profile/779242486186246155/comments`));
+  assert.deepEqual(read.comments, []);
+
+  const denied = await fetch(`${ctx.base}/api/profile/779242486186246155/comments`, {
+    method: 'POST',
+    body: '{"body":"hi"}',
+  });
+  assert.equal(denied.status, 401);
+
+  const posted = await fetch(`${ctx.base}/api/profile/779242486186246155/comments`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', Origin: SITE },
+    body: JSON.stringify({ body: 'Wonderful builder!' }),
+  });
+  assert.equal(posted.status, 201);
+  const comment = await json(posted);
+  assert.equal(comment.body, 'Wonderful builder!');
+  assert.equal(comment.targetId, '779242486186246155');
+  assert.equal(hooked.length, 1);
+
+  const again = await json(await fetch(`${ctx.base}/api/profile/779242486186246155/comments`));
+  assert.equal(again.comments.length, 1);
+  ctx.server.close();
+});

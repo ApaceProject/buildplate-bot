@@ -96,6 +96,20 @@ const SCHEMA = `
   );
   CREATE INDEX IF NOT EXISTS idx_reports_status ON reports(status, id);
 
+  -- Profile comments (the guestbook under someone's author page) — a
+  -- DIFFERENT thing from buildplate comments: nothing is shared between
+  -- the two tables on purpose.
+  CREATE TABLE IF NOT EXISTS profile_comments (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    target_id   TEXT NOT NULL,   -- the profile owner's Discord ID
+    discord_id  TEXT NOT NULL,   -- who wrote it
+    author_name TEXT NOT NULL,
+    body        TEXT NOT NULL,
+    created_at  INTEGER NOT NULL,
+    deleted_at  INTEGER
+  );
+  CREATE INDEX IF NOT EXISTS idx_profile_comments ON profile_comments(target_id, id);
+
   -- The durable upload log behind the per-account rate limit (6 per 30 min).
   CREATE TABLE IF NOT EXISTS uploads (
     discord_id TEXT NOT NULL,
@@ -176,6 +190,20 @@ export function createWebStore(dbPath) {
     reportGet: db.prepare('SELECT * FROM reports WHERE id = ?'),
     reportResolve: db.prepare(
       "UPDATE reports SET status = ?, handled_by = ?, handled_at = ? WHERE id = ? AND status = 'open'"
+    ),
+
+    profileCommentAdd: db.prepare(
+      'INSERT INTO profile_comments (target_id, discord_id, author_name, body, created_at) VALUES (?, ?, ?, ?, ?)'
+    ),
+    profileCommentsList: db.prepare(
+      'SELECT id, target_id, discord_id, author_name, body, created_at FROM profile_comments ' +
+        'WHERE target_id = ? AND deleted_at IS NULL ORDER BY id ASC'
+    ),
+    profileCommentGet: db.prepare(
+      'SELECT id, target_id, discord_id, author_name, body, created_at FROM profile_comments WHERE id = ? AND deleted_at IS NULL'
+    ),
+    profileCommentSoftDelete: db.prepare(
+      'UPDATE profile_comments SET deleted_at = ? WHERE id = ? AND deleted_at IS NULL'
     ),
 
     uploadAdd: db.prepare('INSERT INTO uploads (discord_id, created_at) VALUES (?, ?)'),
@@ -471,6 +499,50 @@ export function createWebStore(dbPath) {
     return stmts.reportResolve.run(status === 'removed' ? 'removed' : 'dismissed', handledBy, Date.now(), id).changes > 0;
   }
 
+  /* ------------------ profile comments (the guestbook) ------------------ */
+
+  const PROFILE_COMMENT_MAX = 1000;
+
+  /** Adds a profile comment (target = the profile owner's Discord ID). */
+  function addProfileComment(targetId, { discordId, authorName, body }) {
+    if (typeof targetId !== 'string' || !/^\d+$/.test(targetId)) return null;
+    if (typeof discordId !== 'string' || discordId === '') return null;
+    const text = typeof body === 'string' ? body.trim() : '';
+    if (text.length < 1 || text.length > PROFILE_COMMENT_MAX) return null;
+    const name = (typeof authorName === 'string' && authorName !== '' ? authorName : 'unknown').slice(0, 64);
+    const result = stmts.profileCommentAdd.run(targetId, discordId, name, text, Date.now());
+    return getProfileComment(Number(result.lastInsertRowid));
+  }
+
+  function getProfileComment(id) {
+    const row = stmts.profileCommentGet.get(id);
+    if (row === undefined) return null;
+    return {
+      id: row.id,
+      targetId: row.target_id,
+      discordId: row.discord_id,
+      authorName: row.author_name,
+      body: row.body,
+      createdAt: row.created_at,
+    };
+  }
+
+  function listProfileComments(targetId) {
+    if (typeof targetId !== 'string' || !/^\d+$/.test(targetId)) return [];
+    return stmts.profileCommentsList.all(targetId).map((row) => ({
+      id: row.id,
+      targetId: row.target_id,
+      discordId: row.discord_id,
+      authorName: row.author_name,
+      body: row.body,
+      createdAt: row.created_at,
+    }));
+  }
+
+  function deleteProfileComment(id) {
+    return stmts.profileCommentSoftDelete.run(Date.now(), id).changes > 0;
+  }
+
   /* ------------------ the durable upload log ------------------ */
 
   function recordUpload(discordId) {
@@ -503,6 +575,10 @@ export function createWebStore(dbPath) {
     getReport,
     openReports,
     resolveReport,
+    addProfileComment,
+    getProfileComment,
+    listProfileComments,
+    deleteProfileComment,
     recordUpload,
     countRecentUploads,
     close: () => db.close(),
