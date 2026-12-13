@@ -24,6 +24,8 @@ import {
   buildDuplicateReply,
   buildNotFoundReply,
   buildRemoveConfirmText,
+  buildServeFileText,
+  buildRemovingText,
   parsePlateCommand,
   parsePrefixedId,
   plateButtons,
@@ -273,6 +275,14 @@ test('removeConfirmButtons carries the plate ID and the source message id', () =
   assert.equal(cancel.style, 2); // Secondary
   assert.equal(cancel.label, 'Cancel');
   assert.equal(cancel.custom_id, 'remove-cancel');
+  assert.equal(confirm.disabled, false);
+  assert.equal(cancel.disabled, false);
+});
+
+test('removeConfirmButtons grays the pair out while a removal runs', () => {
+  const [confirm, cancel] = removeConfirmButtons('DLY-0BN', '111222333444555666', true).toJSON().components;
+  assert.equal(confirm.disabled, true);
+  assert.equal(cancel.disabled, true);
 });
 
 test('the removal and slash replies say what they do', () => {
@@ -283,6 +293,16 @@ test('the removal and slash replies say what they do', () => {
     /Remove "Desert Dirt House" \(`DLY-0BN`\).*plate file, the thumbnail and the catalog entry/
   );
   assert.match(REPLY_SLASH_BAD_CODE, /1BF-1H9/);
+});
+
+test('the Get-file reply is the file alone — no duplicate embed text', () => {
+  const text = buildServeFileText('DLY-0BN');
+  assert.match(text, /`DLY-0BN\.buildplate`/);
+  assert.match(text, /import it in the Apace panel/);
+});
+
+test('the removal working note names the plate and says it is in progress', () => {
+  assert.equal(buildRemovingText('DLY-0BN'), 'Removing `DLY-0BN` from the catalog…');
 });
 
 test('plateReplyPayload binds the preview upload when it has one', () => {

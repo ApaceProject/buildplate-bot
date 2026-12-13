@@ -45,13 +45,16 @@
 //      anywhere in the guild. The bot answers with the plate's embed
 //      (name, description, type, price, tags, author, the preview INSIDE
 //      the embed, the community code and the site link) and a button row
-//      under it: "Open on the site" (a link), "Get file" (the .buildplate,
-//      served ephemerally so the channel never spams), and "Remove
-//      buildplate" — curator role only, guarded by a confirm/cancel pair;
-//      confirming deletes the plate file, the thumbnail and the catalog
-//      entry, and marks the embed Removed. Commands are registered
-//      guild-scoped through the intake channel's guild (instant) on
-//      startup, globally as a fallback.
+//      under it: "Open on the site" (a link), "Get file" (the .buildplate
+//      ONLY — served ephemerally so the channel never spams; the embed
+//      stays on the /buildplate message, it is never re-sent as a
+//      duplicate), and "Remove buildplate" — curator role only, guarded
+//      by a confirm/cancel pair; confirming first flips the confirmation
+//      to "Removing…" with the buttons grayed out (the three catalog
+//      commits take seconds), then deletes the plate file, the thumbnail
+//      and the catalog entry, and marks the embed Removed. Commands are
+//      registered guild-scoped through the intake channel's guild
+//      (instant) on startup, globally as a fallback.
 //
 // Storage: the public GitHub catalog repository (GITHUB_REPO, branch BRANCH)
 // via the REST Contents API — the repository is used exactly like a bucket
@@ -148,6 +151,29 @@ export const REPLY_REMOVE_NO_ROLE = 'Only curators can remove buildplates.';
 export const REPLY_REMOVE_CANCELLED = 'Cancelled — nothing was removed.';
 
 /**
+ * The Get-file reply body: names the file so a bare ephemeral attachment is
+ * not the whole message. The plate's embed (name, preview, link) already
+ * lives on the /buildplate message the button sits under — repeating it
+ * here just duplicates the picture one scroll up.
+ *
+ * @param {string} id normalized community ID
+ */
+export function buildServeFileText(id) {
+  return `Here's \`${id}.buildplate\` — import it in the Apace panel.`;
+}
+
+/**
+ * The instant working note after Confirm removal is clicked — shown before
+ * the first GitHub call leaves, so the button answers the click instead of
+ * going silent for the seconds the three catalog commits take.
+ *
+ * @param {string} id normalized community ID
+ */
+export function buildRemovingText(id) {
+  return `Removing \`${id}\` from the catalog…`;
+}
+
+/**
  * The removal confirmation the curator gets after clicking Remove
  * buildplate — one explicit look at what is about to be deleted.
  *
@@ -201,13 +227,21 @@ export function plateButtons(id, siteBase) {
  * id to mark that message Removed (the confirmation itself is ephemeral and
  * knows nothing about it).
  *
+ * `disabled` renders the pair grayed out — the working state right after
+ * Confirm removal is clicked, while the catalog commits run.
+ *
  * @param {string} id normalized community ID
  * @param {string} messageId id of the /buildplate reply message
+ * @param {boolean} [disabled] gray both buttons out (removal in progress)
  */
-export function removeConfirmButtons(id, messageId) {
+export function removeConfirmButtons(id, messageId, disabled = false) {
   return new ActionRowBuilder().addComponents(
-    new ButtonBuilder().setCustomId(`${REMOVE_CONFIRM_PREFIX}${messageId}:${id}`).setLabel('Confirm removal').setStyle(ButtonStyle.Danger),
-    new ButtonBuilder().setCustomId(REMOVE_CANCEL_ID).setLabel('Cancel').setStyle(ButtonStyle.Secondary)
+    new ButtonBuilder()
+      .setCustomId(`${REMOVE_CONFIRM_PREFIX}${messageId}:${id}`)
+      .setLabel('Confirm removal')
+      .setStyle(ButtonStyle.Danger)
+      .setDisabled(disabled),
+    new ButtonBuilder().setCustomId(REMOVE_CANCEL_ID).setLabel('Cancel').setStyle(ButtonStyle.Secondary).setDisabled(disabled)
   );
 }
 
@@ -661,7 +695,9 @@ export async function startBot(config = loadConfig()) {
   /**
    * The Get-file button under a /buildplate reply: the .buildplate served
    * ephemerally (only the clicker sees it — the file never spams the
-   * channel), with the same embed riding along for context.
+   * channel). The embed and its preview stay on the /buildplate message
+   * itself — re-sending them here just duplicated the picture that is
+   * already one scroll up, so the reply is the file and nothing else.
    *
    * @param {import('discord.js').ButtonInteraction} interaction
    * @param {string} id normalized community ID
@@ -696,11 +732,9 @@ export async function startBot(config = loadConfig()) {
       return;
     }
 
-    const previewBuffer = await downloadEntryPreview(entry);
-    const payload = plateReplyPayload(entry, config.siteBase, previewBuffer);
     await interaction.editReply({
-      embeds: payload.embeds,
-      files: [new AttachmentBuilder(plateBuffer).setName(`${id}.buildplate`), ...payload.files],
+      content: buildServeFileText(id),
+      files: [new AttachmentBuilder(plateBuffer).setName(`${id}.buildplate`)],
     });
   }
 
@@ -745,10 +779,12 @@ export async function startBot(config = loadConfig()) {
 
   /**
    * Confirm removal — three GitHub commits (file, thumbnail, index entry)
-   * take seconds, so the confirmation flips to a working note first. On
-   * success the plate's /buildplate message in the channel is marked
-   * Removed (red embed, no buttons); on failure the buttons on the
-   * confirmation's source message stay live for a retry.
+   * take seconds, so the confirmation flips to a working note FIRST —
+   * "Removing…" with the buttons grayed out — before the first GitHub
+   * call leaves (a silent deferUpdate looks like a dead button and people
+   * click twice). On success the plate's /buildplate message in the channel
+   * is marked Removed (red embed, no buttons); on failure the buttons on
+   * the confirmation's source message stay live for a retry.
    *
    * @param {import('discord.js').ButtonInteraction} interaction
    * @param {string} messageId id of the /buildplate reply being removed
@@ -761,7 +797,10 @@ export async function startBot(config = loadConfig()) {
       await interaction.reply({ content: REPLY_REMOVE_NO_ROLE, ephemeral: true });
       return;
     }
-    await interaction.deferUpdate();
+    await interaction.update({
+      content: buildRemovingText(id),
+      components: [removeConfirmButtons(id, messageId, true)],
+    });
 
     try {
       await storage.remove(id);
