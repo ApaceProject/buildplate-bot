@@ -7,6 +7,7 @@ import assert from 'node:assert/strict';
 
 import {
   addToIndex,
+  removeFromIndex,
   createGitHubClient,
   INDEX_PATH,
   FILES_DIR,
@@ -31,6 +32,7 @@ function createFakeGitHubApi({ initialFiles = {}, putFailures = [] } = {}) {
     files: new Map(Object.entries(initialFiles).map(([path, body]) => [path, Buffer.from(body)])),
     shas: new Map(Object.keys(initialFiles).map((path) => [path, `sha-0-${path}`])),
     puts: [], // recorded PUT bodies (parsed)
+    deletes: [], // recorded DELETE bodies (parsed)
     calls: [], // recorded { method, path, ref }
   };
   let shaCounter = 0;
@@ -89,6 +91,17 @@ function createFakeGitHubApi({ initialFiles = {}, putFailures = [] } = {}) {
       state.shas.set(path, nextSha());
       state.puts.push(body);
       return Response.json({ content: { sha: state.shas.get(path) }, commit: { sha: 'commit-sha' } });
+    }
+    if (method === 'DELETE') {
+      const body = JSON.parse(init.body);
+      assert.equal(body.branch, BRANCH, 'every DELETE must commit to the bound branch');
+      if (!state.files.has(path) || body.sha !== state.shas.get(path)) {
+        return new Response('{"message": "conflict"}', { status: 409 });
+      }
+      state.deletes.push(body);
+      state.files.delete(path);
+      state.shas.delete(path);
+      return Response.json({ content: null, commit: { sha: `delete-${nextSha()}` } });
     }
     throw new Error(`unexpected method ${method}`);
   }
@@ -363,6 +376,92 @@ test('updateIndex gives up after one retry (a second conflict throws)', async ()
       return true;
     }
   );
+});
+
+// ------------------------------------------------------------- removeFromIndex
+
+test('removeFromIndex drops the entry by ID (any display form) and keeps the rest', () => {
+  const previous = {
+    schemaVersion: 1,
+    generatedBy: 'something-else',
+    plates: [entry('AAA-111'), { id: 'bbb222', name: 'Odd display form' }, entry('ZZZ-999')],
+  };
+  const next = removeFromIndex(previous, 'BBB-222');
+
+  assert.equal(next.generatedBy, 'something-else'); // unknown fields survive
+  assert.deepEqual(
+    next.plates.map((plate) => plate.id),
+    ['AAA-111', 'ZZZ-999']
+  );
+  // The previous index object itself is left alone.
+  assert.equal(previous.plates.length, 3);
+});
+
+test('removeFromIndex seeds schemaVersion and an empty plates array on malformed input', () => {
+  assert.deepEqual(removeFromIndex({}, 'AAA-111'), { schemaVersion: 1, plates: [] });
+  assert.deepEqual(removeFromIndex(null, 'AAA-111'), { schemaVersion: 1, plates: [] });
+});
+
+test('removeFromIndex keeps everything when the ID is not a community ID', () => {
+  const previous = { schemaVersion: 1, plates: [entry('AAA-111')] };
+  assert.deepEqual(removeFromIndex(previous, 'nonsense').plates.map((plate) => plate.id), ['AAA-111']);
+});
+
+// ------------------------------------------------------------------ deleteFile
+
+test('deleteFile reads the sha first and commits the deletion to the bound branch', async () => {
+  const api = createFakeGitHubApi({
+    initialFiles: {
+      'files/1BF-1H9.buildplate': Buffer.from('plate'),
+      'index.json': Buffer.from('{}'),
+    },
+  });
+  const client = createClient(api);
+
+  assert.equal(await client.deleteFile('files/1BF-1H9.buildplate', 'remove plate'), true);
+
+  assert.equal(api.state.files.has('files/1BF-1H9.buildplate'), false);
+  assert.equal(api.state.deletes.length, 1);
+  assert.equal(api.state.deletes[0].message, 'remove plate');
+  assert.equal(api.state.deletes[0].branch, BRANCH);
+  assert.equal(api.state.deletes[0].sha, 'sha-0-files/1BF-1H9.buildplate');
+  assert.deepEqual(api.state.calls, [
+    { method: 'GET', path: 'files/1BF-1H9.buildplate', ref: BRANCH },
+    { method: 'DELETE', path: 'files/1BF-1H9.buildplate', ref: undefined },
+  ]);
+});
+
+test('deleteFile answers false for a missing file (404) — removal is idempotent', async () => {
+  const api = createFakeGitHubApi();
+  const client = createClient(api);
+
+  assert.equal(await client.deleteFile('files/NOPE-000.png', 'remove thumbnail'), false);
+  assert.deepEqual(api.state.calls, [{ method: 'GET', path: 'files/NOPE-000.png', ref: BRANCH }]);
+  assert.equal(api.state.deletes.length, 0); // nothing committed
+});
+
+// --------------------------------------------------------- updateIndexRemoval
+
+test('updateIndexRemoval commits the index without the entry, retry and all', async () => {
+  const seed = JSON.stringify({
+    schemaVersion: 1,
+    extraTopLevel: 'keep me',
+    plates: [entry('BBB-222'), entry('AAA-111')],
+  });
+  const api = createFakeGitHubApi({ initialFiles: { [INDEX_PATH]: Buffer.from(seed) } });
+  const client = createClient(api);
+
+  await client.updateIndexRemoval('AAA-111');
+
+  const stored = JSON.parse(api.state.files.get(INDEX_PATH).toString('utf8'));
+  assert.equal(stored.extraTopLevel, 'keep me');
+  assert.deepEqual(
+    stored.plates.map((plate) => plate.id),
+    ['BBB-222']
+  );
+  assert.match(api.state.puts[0].message, /community: remove buildplate AAA-111/);
+  assert.equal(api.state.puts[0].branch, BRANCH);
+  assert.equal(api.state.puts[0].sha, 'sha-0-index.json');
 });
 
 // ----------------------------------------------------------------- listFiles

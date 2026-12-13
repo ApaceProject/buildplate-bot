@@ -41,6 +41,17 @@
 //      preview rendered INSIDE the embed via attachment://preview.png, the
 //      community code and the site link). Works in both the public intake
 //      and the private review channel.
+//   7. `/buildplate code:<XXX-XXX>` — the slash command EVERYONE can use,
+//      anywhere in the guild. The bot answers with the plate's embed
+//      (name, description, type, price, tags, author, the preview INSIDE
+//      the embed, the community code and the site link) and a button row
+//      under it: "Open on the site" (a link), "Get file" (the .buildplate,
+//      served ephemerally so the channel never spams), and "Remove
+//      buildplate" — curator role only, guarded by a confirm/cancel pair;
+//      confirming deletes the plate file, the thumbnail and the catalog
+//      entry, and marks the embed Removed. Commands are registered
+//      guild-scoped through the intake channel's guild (instant) on
+//      startup, globally as a fallback.
 //
 // Storage: the public GitHub catalog repository (GITHUB_REPO, branch BRANCH)
 // via the REST Contents API — the repository is used exactly like a bucket
@@ -62,6 +73,7 @@ import {
   GatewayIntentBits,
   AttachmentBuilder,
   ModalBuilder,
+  SlashCommandBuilder,
   TextInputBuilder,
   TextInputStyle,
 } from 'discord.js';
@@ -94,6 +106,139 @@ export const REPLY_SERVE_NO_ROLE = 'Only curators can serve catalog buildplates.
  */
 export function buildNotFoundReply(id) {
   return `No buildplate ${id} in the catalog — the code may be mistyped, or the plate was never approved.`;
+}
+
+// --------------------------------------------------------- slash commands
+
+/** Name of the one slash command: `/buildplate`. */
+export const SLASH_BUILDPLATE_NAME = 'buildplate';
+
+/** CustomId prefixes/pieces of the /buildplate button row and its confirmations. */
+export const SERVE_CUSTOM_ID_PREFIX = 'serve:';
+export const REMOVE_CUSTOM_ID_PREFIX = 'remove:';
+export const REMOVE_CONFIRM_PREFIX = 'remove-confirm:';
+export const REMOVE_CANCEL_ID = 'remove-cancel';
+
+/**
+ * The bot's slash commands, registered guild-scoped on startup (through the
+ * intake channel's guild — the bot lives in exactly that one) with a global
+ * fallback. `/buildplate code:<XXX-XXX>` is open to EVERYONE: the catalog is
+ * public data. Only the Remove button below the reply is curator-gated.
+ */
+export const SLASH_COMMANDS = [
+  new SlashCommandBuilder()
+    .setName(SLASH_BUILDPLATE_NAME)
+    .setDescription('Show a community buildplate from the catalog')
+    .addStringOption((option) =>
+      option
+        .setName('code')
+        .setDescription('The community code, e.g. 1BF-1H9')
+        .setRequired(true)
+    ),
+];
+
+/** /buildplate with an argument that is not a community code at all. */
+export const REPLY_SLASH_BAD_CODE =
+  'That is not a community code — codes look like `1BF-1H9` (three letters or digits, a dash, three more). Try the code shown on the plate\'s catalog entry.';
+
+/** Ephemeral refusal for non-curators clicking Remove buildplate. */
+export const REPLY_REMOVE_NO_ROLE = 'Only curators can remove buildplates.';
+
+/** The cancel button of the removal confirmation. */
+export const REPLY_REMOVE_CANCELLED = 'Cancelled — nothing was removed.';
+
+/**
+ * The removal confirmation the curator gets after clicking Remove
+ * buildplate — one explicit look at what is about to be deleted.
+ *
+ * @param {string} name the plate's display name
+ * @param {string} id the normalized community ID
+ */
+export function buildRemoveConfirmText(name, id) {
+  return `Remove "${name}" (\`${id}\`) from the catalog? This deletes the plate file, the thumbnail and the catalog entry.`;
+}
+
+/**
+ * Splits a prefixed button customId into its payload parts.
+ * `serve:DLY-0BN` + `serve:` -> `['DLY-0BN']`;
+ * `remove-confirm:<messageId>:<ID>` + `remove-confirm:` -> `['<messageId>', '<ID>']`.
+ * Null when the customId does not carry the prefix or the payload is empty.
+ *
+ * @param {string} customId
+ * @param {string} prefix
+ * @returns {string[] | null}
+ */
+export function parsePrefixedId(customId, prefix) {
+  if (typeof customId !== 'string' || !customId.startsWith(prefix)) return null;
+  const rest = customId.slice(prefix.length);
+  if (rest === '') return null;
+  return rest.split(':');
+}
+
+/**
+ * The button row under a /buildplate reply. Three doors, ordered by how
+ * harmless they are: the site link (green-ish safe), the plate file
+ * (ephemeral), and the one destructive action — Remove buildplate, Danger
+ * red, gated to the curator role and confirmed before anything is deleted.
+ * Pure builder, exported for tests.
+ *
+ * @param {string} id normalized community ID
+ * @param {string} siteBase deployed website folder of the branch (config.siteBase)
+ */
+export function plateButtons(id, siteBase) {
+  const base = siteBase.endsWith('/') ? siteBase : `${siteBase}/`;
+  return new ActionRowBuilder().addComponents(
+    new ButtonBuilder().setLabel('Open on the site').setStyle(ButtonStyle.Link).setURL(`${base}community.html#${id}`),
+    new ButtonBuilder().setCustomId(`${SERVE_CUSTOM_ID_PREFIX}${id}`).setLabel('Get file').setStyle(ButtonStyle.Primary),
+    new ButtonBuilder().setCustomId(`${REMOVE_CUSTOM_ID_PREFIX}${id}`).setLabel('Remove buildplate').setStyle(ButtonStyle.Danger)
+  );
+}
+
+/**
+ * The confirm/cancel pair under the removal confirmation. The confirm
+ * customId carries BOTH the plate ID and the id of the /buildplate message
+ * the button sat under — after deleting, the bot needs the original message
+ * id to mark that message Removed (the confirmation itself is ephemeral and
+ * knows nothing about it).
+ *
+ * @param {string} id normalized community ID
+ * @param {string} messageId id of the /buildplate reply message
+ */
+export function removeConfirmButtons(id, messageId) {
+  return new ActionRowBuilder().addComponents(
+    new ButtonBuilder().setCustomId(`${REMOVE_CONFIRM_PREFIX}${messageId}:${id}`).setLabel('Confirm removal').setStyle(ButtonStyle.Danger),
+    new ButtonBuilder().setCustomId(REMOVE_CANCEL_ID).setLabel('Cancel').setStyle(ButtonStyle.Secondary)
+  );
+}
+
+/**
+ * Registers the slash commands. Guild-scoped through the intake channel's
+ * guild when possible — the bot is a single-guild bot and guild commands
+ * appear INSTANTLY (global ones can take up to an hour) — global as the
+ * fallback. Requires the `applications.commands` scope on the bot's invite;
+ * on failure this logs and the bot keeps running (everything but the slash
+ * commands works without them).
+ *
+ * @param {import('discord.js').Client} client a READY client
+ * @param {object} config validated config (config.publicChannelId)
+ */
+export async function registerSlashCommands(client, config) {
+  const body = SLASH_COMMANDS.map((command) => command.toJSON());
+  try {
+    const channel = await client.channels.fetch(config.publicChannelId).catch(() => null);
+    const guildId = channel?.guild?.id;
+    if (guildId !== undefined && guildId !== null) {
+      const guild = await client.guilds.fetch(guildId);
+      await guild.commands.set(body);
+      console.log(`[bot] Slash commands registered on guild ${guildId}.`);
+      return;
+    }
+    console.warn('[bot] PUBLIC_CHANNEL_ID did not resolve to a guild — registering slash commands globally.');
+  } catch (error) {
+    console.warn(`[bot] Guild-scoped slash command registration failed (${error.message}) — trying global.`);
+  }
+  await client.application.commands.set(body);
+  console.log('[bot] Slash commands registered globally (they can take up to an hour to appear).');
 }
 
 /**
@@ -176,6 +321,26 @@ export function plateServeEmbed(entry, siteBase, hasPreview = false) {
 
   if (hasPreview) embed.setImage('attachment://preview.png');
   return embed;
+}
+
+/**
+ * The embed (+ preview upload) a /buildplate reply and the Get-file button
+ * carry: the serve embed, plus the entry's raw thumbnail URL as the image
+ * fallback when no upload rides along — the preview then renders straight
+ * from the CDN instead of disappearing. Pure builder, exported for tests.
+ *
+ * @param {object} entry the catalog index entry
+ * @param {string} siteBase deployed website folder of the branch (config.siteBase)
+ * @param {Buffer | null} previewBuffer the downloaded preview.png, or null
+ * @returns {{embeds: EmbedBuilder[], files: AttachmentBuilder[]}}
+ */
+export function plateReplyPayload(entry, siteBase, previewBuffer) {
+  const embed = plateServeEmbed(entry, siteBase, previewBuffer !== null);
+  if (previewBuffer === null && typeof entry?.thumbnail === 'string' && entry.thumbnail !== '') {
+    embed.setImage(entry.thumbnail);
+  }
+  const files = previewBuffer === null ? [] : [new AttachmentBuilder(previewBuffer).setName('preview.png')];
+  return { embeds: [embed], files };
 }
 
 /**
@@ -354,10 +519,36 @@ export async function startBot(config = loadConfig()) {
     }
   }
 
-  client.once(Events.ClientReady, (ready) => {
+  client.once(Events.ClientReady, async (ready) => {
     console.log(`[bot] Logged in as ${ready.user.tag} (catalog repo ${storage.repo}, branch ${storage.branch}).`);
     console.log(`[bot] Watching intake channel ${config.publicChannelId}; review channel ${config.privateChannelId} (curator role ${config.allowedRoleId}).`);
+    try {
+      await registerSlashCommands(ready, config);
+    } catch (error) {
+      // Registration is additive — the intake flow and !plate work without it.
+      console.error('[bot] Slash command registration failed:', error);
+    }
   });
+
+  /**
+   * Downloads one entry's thumbnail (its raw URL), or null when the entry
+   * carries none or the download fails — a missing preview must never eat
+   * the reply that carries the plate itself.
+   *
+   * @param {object} entry catalog index entry
+   * @returns {Promise<Buffer | null>}
+   */
+  async function downloadEntryPreview(entry) {
+    if (typeof entry?.thumbnail !== 'string' || entry.thumbnail === '') return null;
+    try {
+      const response = await fetch(entry.thumbnail);
+      if (response.ok) return Buffer.from(await response.arrayBuffer());
+      console.warn(`[bot] Could not download ${entry.thumbnail} (HTTP ${response.status}).`);
+    } catch (error) {
+      console.warn(`[bot] Could not download ${entry.thumbnail} (${error.message}).`);
+    }
+    return null;
+  }
 
   /** Resolves a message's member even when the payload is partial/missing. */
   async function resolveMember(message) {
@@ -424,25 +615,189 @@ export async function startBot(config = loadConfig()) {
       return;
     }
 
-    // The preview is optional: a plate without one just skips the image.
-    let previewBuffer = null;
-    if (typeof entry.thumbnail === 'string' && entry.thumbnail) {
-      try {
-        const response = await fetch(entry.thumbnail);
-        if (response.ok) previewBuffer = Buffer.from(await response.arrayBuffer());
-      } catch (error) {
-        console.warn(`[bot] Could not download ${entry.thumbnail} (${error.message}).`);
-      }
+    const previewBuffer = await downloadEntryPreview(entry);
+    const payload = plateReplyPayload(entry, config.siteBase, previewBuffer);
+    await message.reply({
+      embeds: payload.embeds,
+      files: [new AttachmentBuilder(plateBuffer).setName(`${id}.buildplate`), ...payload.files],
+    });
+  }
+
+  // ------------------------------------------------------- /buildplate
+
+  /**
+   * `/buildplate code:<XXX-XXX>` — open to EVERYONE (the catalog is public
+   * data). The reply is the plate's embed plus the button row; the only
+   * curator gate in this flow is the Remove button below it.
+   *
+   * @param {import('discord.js').ChatInputCommandInteraction} interaction
+   */
+  async function handleBuildplateCommand(interaction) {
+    const id = normalizeId(interaction.options.getString('code', true));
+    if (id === null) {
+      await interaction.reply({ content: REPLY_SLASH_BAD_CODE, ephemeral: true });
+      return;
+    }
+    await interaction.deferReply(); // the catalog read + preview download can exceed the ack window
+
+    let entry = null;
+    try {
+      entry = await storage.findEntryById(id);
+    } catch (error) {
+      console.error('[bot] The catalog read for /buildplate failed:', error);
+      await interaction.editReply('Could not read the catalog (GitHub error). Try again in a moment.');
+      return;
+    }
+    if (entry === null) {
+      await interaction.editReply(buildNotFoundReply(id));
+      return;
     }
 
-    const files = [new AttachmentBuilder(plateBuffer).setName(`${id}.buildplate`)];
-    if (previewBuffer !== null) {
-      files.push(new AttachmentBuilder(previewBuffer).setName('preview.png'));
+    const previewBuffer = await downloadEntryPreview(entry);
+    const payload = plateReplyPayload(entry, config.siteBase, previewBuffer);
+    await interaction.editReply({ ...payload, components: [plateButtons(id, config.siteBase)] });
+  }
+
+  /**
+   * The Get-file button under a /buildplate reply: the .buildplate served
+   * ephemerally (only the clicker sees it — the file never spams the
+   * channel), with the same embed riding along for context.
+   *
+   * @param {import('discord.js').ButtonInteraction} interaction
+   * @param {string} id normalized community ID
+   */
+  async function handleServeButton(interaction, id) {
+    await interaction.deferReply({ ephemeral: true });
+
+    let entry = null;
+    try {
+      entry = await storage.findEntryById(id);
+    } catch (error) {
+      console.error('[bot] The catalog read for the file button failed:', error);
+      await interaction.editReply('Could not read the catalog (GitHub error). Try again in a moment.');
+      return;
     }
-    await message.reply({
-      embeds: [plateServeEmbed(entry, config.siteBase, previewBuffer !== null)],
-      files,
+    if (entry === null) {
+      await interaction.editReply(buildNotFoundReply(id));
+      return;
+    }
+
+    let plateBuffer = null;
+    let plateStatus = 0;
+    try {
+      const response = await fetch(entry.file);
+      plateStatus = response.status;
+      if (response.ok) plateBuffer = Buffer.from(await response.arrayBuffer());
+    } catch (error) {
+      console.warn(`[bot] Could not download ${entry.file} (${error.message}).`);
+    }
+    if (plateBuffer === null) {
+      await interaction.editReply(`Could not download ${id} from the catalog (HTTP ${plateStatus}). Try again in a moment.`);
+      return;
+    }
+
+    const previewBuffer = await downloadEntryPreview(entry);
+    const payload = plateReplyPayload(entry, config.siteBase, previewBuffer);
+    await interaction.editReply({
+      embeds: payload.embeds,
+      files: [new AttachmentBuilder(plateBuffer).setName(`${id}.buildplate`), ...payload.files],
     });
+  }
+
+  /**
+   * The Remove buildplate button — the same curator role as the review
+   * buttons. Curators get an explicit confirm/cancel pair first; a removal
+   * is never one stray tap away.
+   *
+   * @param {import('discord.js').ButtonInteraction} interaction
+   * @param {string} id normalized community ID
+   */
+  async function handleRemoveButton(interaction, id) {
+    if (!hasCuratorRole(interaction.member, config.allowedRoleId)) {
+      console.warn(
+        `[bot] Remove refused for user ${interaction.user.id}: expected role ` +
+          `${config.allowedRoleId}, member roles [${memberRoleIds(interaction.member) || 'none'}].`
+      );
+      await interaction.reply({ content: REPLY_REMOVE_NO_ROLE, ephemeral: true });
+      return;
+    }
+    await interaction.deferReply({ ephemeral: true });
+
+    let entry = null;
+    try {
+      entry = await storage.findEntryById(id);
+    } catch (error) {
+      console.error('[bot] The catalog read before removing failed:', error);
+      await interaction.editReply('Could not read the catalog (GitHub error). Try again in a moment.');
+      return;
+    }
+    if (entry === null) {
+      await interaction.editReply(buildNotFoundReply(id));
+      return;
+    }
+
+    const name = typeof entry.name === 'string' && entry.name ? entry.name : id;
+    await interaction.editReply({
+      content: buildRemoveConfirmText(name, id),
+      components: [removeConfirmButtons(id, interaction.message.id)],
+    });
+  }
+
+  /**
+   * Confirm removal — three GitHub commits (file, thumbnail, index entry)
+   * take seconds, so the confirmation flips to a working note first. On
+   * success the plate's /buildplate message in the channel is marked
+   * Removed (red embed, no buttons); on failure the buttons on the
+   * confirmation's source message stay live for a retry.
+   *
+   * @param {import('discord.js').ButtonInteraction} interaction
+   * @param {string} messageId id of the /buildplate reply being removed
+   * @param {string} id normalized community ID
+   */
+  async function handleRemoveConfirm(interaction, messageId, id) {
+    // The confirmation is ephemeral (only its curator sees it), but the
+    // customId is still just a click — the same role gate as everywhere.
+    if (!hasCuratorRole(interaction.member, config.allowedRoleId)) {
+      await interaction.reply({ content: REPLY_REMOVE_NO_ROLE, ephemeral: true });
+      return;
+    }
+    await interaction.deferUpdate();
+
+    try {
+      await storage.remove(id);
+    } catch (error) {
+      console.error('[bot] The catalog removal failed:', error);
+      await interaction.editReply({
+        content: `Removing ${id} failed — ${error instanceof Error ? error.message : String(error)}. Nothing else was touched; try again.`,
+        components: [],
+      });
+      return;
+    }
+
+    // Mark the plate's public message Removed: red embed, a Removed footer,
+    // no buttons. The attachment://preview.png binding only holds while an
+    // upload rides along, so the image swaps to the upload's CDN URL and
+    // the body upload drops — the picture stays inside the embed, once.
+    try {
+      const original = await interaction.channel?.messages.fetch(messageId).catch(() => null);
+      if (original !== null && original.embeds.length > 0) {
+        const embed = EmbedBuilder.from(original.embeds[0])
+          .setColor(COLORS.rejected)
+          .setFooter({ text: `Removed from the catalog — ${id}` });
+        const uploaded = [...(original.attachments?.values() ?? [])].find((file) => file.name === 'preview.png');
+        if (uploaded !== undefined) embed.setImage(uploaded.url);
+        await original.edit({ embeds: [embed], components: [], attachments: [] });
+      }
+    } catch (error) {
+      console.warn(`[bot] Could not mark the ${id} message as removed (${error.message}).`);
+    }
+
+    await interaction.editReply({ content: `Removed ${id} from the catalog.`, components: [] });
+  }
+
+  /** Cancel button of the removal confirmation — nothing was touched. */
+  async function handleRemoveCancel(interaction) {
+    await interaction.update({ content: REPLY_REMOVE_CANCELLED, components: [] });
   }
 
   client.on(Events.MessageCreate, async (message) => {
@@ -572,6 +927,37 @@ export async function startBot(config = loadConfig()) {
   client.on(Events.InteractionCreate, async (interaction) => {
     try {
       if (interaction.inGuild() !== true) return;
+
+      // --- /buildplate and its button row -------------------------------
+      if (interaction.isChatInputCommand() && interaction.commandName === SLASH_BUILDPLATE_NAME) {
+        await handleBuildplateCommand(interaction);
+        return;
+      }
+      if (interaction.isButton()) {
+        // The confirm/cancel pair of a pending removal first — their
+        // customIds never share a prefix with the plain row buttons
+        // ("remove-confirm:" / "remove-cancel" vs "remove:"), but explicit
+        // order keeps the routing readable.
+        const confirmParts = parsePrefixedId(interaction.customId, REMOVE_CONFIRM_PREFIX);
+        if (confirmParts !== null && confirmParts.length === 2) {
+          await handleRemoveConfirm(interaction, confirmParts[0], confirmParts[1]);
+          return;
+        }
+        if (interaction.customId === REMOVE_CANCEL_ID) {
+          await handleRemoveCancel(interaction);
+          return;
+        }
+        const removeParts = parsePrefixedId(interaction.customId, REMOVE_CUSTOM_ID_PREFIX);
+        if (removeParts !== null && removeParts.length === 1) {
+          await handleRemoveButton(interaction, removeParts[0]);
+          return;
+        }
+        const serveParts = parsePrefixedId(interaction.customId, SERVE_CUSTOM_ID_PREFIX);
+        if (serveParts !== null && serveParts.length === 1) {
+          await handleServeButton(interaction, serveParts[0]);
+          return;
+        }
+      }
 
       // --- Reject modal submit -------------------------------------------
       if (interaction.isModalSubmit() && interaction.customId.startsWith('reject:')) {

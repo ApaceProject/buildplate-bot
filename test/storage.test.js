@@ -14,7 +14,7 @@ import {
   INDEX_PATH,
   FILES_DIR,
 } from '../src/storage.js';
-import { addToIndex } from '../src/github.js';
+import { addToIndex, removeFromIndex } from '../src/github.js';
 import { sha256Hex } from '../src/hash.js';
 
 const REPO = 'ApaceProject/buildplates';
@@ -50,7 +50,7 @@ function fakeGitHub({ files = {}, index } = {}) {
   if (index !== undefined) {
     store.set(INDEX_PATH, Buffer.from(JSON.stringify(index)));
   }
-  const calls = { putFile: [], updateIndex: [], listFiles: 0, getIndex: 0 };
+  const calls = { putFile: [], updateIndex: [], updateIndexRemoval: [], deleteFile: [], listFiles: 0, getIndex: 0 };
   return {
     calls,
     store,
@@ -63,6 +63,16 @@ function fakeGitHub({ files = {}, index } = {}) {
     async putFile(path, body, message) {
       calls.putFile.push({ path, body: Buffer.from(body), message });
       store.set(path, Buffer.from(body));
+    },
+    async deleteFile(path, message) {
+      calls.deleteFile.push({ path, message });
+      return store.delete(path); // Map.delete: true when something was removed
+    },
+    async updateIndexRemoval(id) {
+      calls.updateIndexRemoval.push(id);
+      const stored = store.get(INDEX_PATH);
+      const index = stored === undefined ? { schemaVersion: 1, plates: [] } : JSON.parse(stored.toString('utf8'));
+      store.set(INDEX_PATH, Buffer.from(`${JSON.stringify(removeFromIndex(index, id), null, 2)}\n`, 'utf8'));
     },
     async updateIndex(entry) {
       calls.updateIndex.push(entry);
@@ -491,6 +501,75 @@ test('publish records both content fingerprints in the entry it commits', async 
   assert.equal(entry.sourceSha256, sha256Hex(SOURCE)); // submitted bytes
   // And the committed file itself still hashes to the entry's sha256.
   assert.equal(sha256Hex(github.store.get('files/AAA-111.buildplate')), entry.sha256);
+});
+
+// ------------------------------------------------------------------- remove
+
+test('remove deletes the plate file, the thumbnail and the index entry', async () => {
+  const github = fakeGitHub({
+    files: {
+      'files/DLY-0BN.buildplate': PLATE,
+      'files/DLY-0BN.png': PREVIEW,
+      'files/AAA-111.buildplate': Buffer.from('another plate'),
+    },
+    index: {
+      schemaVersion: 1,
+      plates: [
+        { id: 'DLY-0BN', name: 'Desert Dirt House', file: 'https://raw.example/DLY-0BN.buildplate' },
+        { id: 'AAA-111', name: 'Other', file: 'https://raw.example/AAA-111.buildplate' },
+      ],
+    },
+  });
+  const storage = makeStorage(github);
+
+  await storage.remove('dly0bn'); // any display form normalizes
+
+  // Both files gone, the other plate's file untouched.
+  assert.equal(github.store.has('files/DLY-0BN.buildplate'), false);
+  assert.equal(github.store.has('files/DLY-0BN.png'), false);
+  assert.equal(github.store.has('files/AAA-111.buildplate'), true);
+  // Exact repo paths and commit messages.
+  assert.deepEqual(
+    github.calls.deleteFile.map(({ path, message }) => ({ path, message })),
+    [
+      { path: 'files/DLY-0BN.buildplate', message: 'community: remove buildplate file DLY-0BN' },
+      { path: 'files/DLY-0BN.png', message: 'community: remove buildplate thumbnail DLY-0BN' },
+    ]
+  );
+  // The index commit drops exactly the removed entry.
+  assert.deepEqual(github.calls.updateIndexRemoval, ['DLY-0BN']);
+  assert.deepEqual(
+    storedIndex(github).plates.map((plate) => plate.id),
+    ['AAA-111']
+  );
+});
+
+test('remove is idempotent: a plate without a thumbnail still removes cleanly', async () => {
+  const github = fakeGitHub({
+    files: { 'files/DLY-0BN.buildplate': PLATE },
+    index: { schemaVersion: 1, plates: [{ id: 'DLY-0BN', name: 'X' }] },
+  });
+  const storage = makeStorage(github);
+
+  await storage.remove('DLY-0BN'); // no thumbnail in the store — its delete just finds nothing
+
+  assert.equal(github.store.has('files/DLY-0BN.buildplate'), false);
+  assert.deepEqual(storedIndex(github).plates, []);
+  // The thumbnail deletion is still requested — idempotent on the real
+  // client, where a 404 answers false without any commit.
+  assert.deepEqual(
+    github.calls.deleteFile.map((call) => call.path),
+    ['files/DLY-0BN.buildplate', 'files/DLY-0BN.png']
+  );
+});
+
+test('remove rejects a malformed ID before touching GitHub', async () => {
+  const github = fakeGitHub();
+  const storage = makeStorage(github);
+
+  await assert.rejects(() => storage.remove('nonsense'), /valid community ID/);
+  assert.equal(github.calls.deleteFile.length, 0);
+  assert.equal(github.calls.updateIndexRemoval.length, 0);
 });
 
 // --------------------------------------------------------------- construction

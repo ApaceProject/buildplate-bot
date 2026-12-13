@@ -12,11 +12,24 @@ import {
   PLATE_COMMAND,
   REPLY_PLATE_USAGE,
   REPLY_SERVE_NO_ROLE,
+  REPLY_REMOVE_NO_ROLE,
+  REPLY_REMOVE_CANCELLED,
+  REPLY_SLASH_BAD_CODE,
+  SERVE_CUSTOM_ID_PREFIX,
+  REMOVE_CUSTOM_ID_PREFIX,
+  REMOVE_CONFIRM_PREFIX,
+  REMOVE_CANCEL_ID,
+  SLASH_COMMANDS,
   buildApprovalDm,
   buildDuplicateReply,
   buildNotFoundReply,
+  buildRemoveConfirmText,
   parsePlateCommand,
+  parsePrefixedId,
+  plateButtons,
+  plateReplyPayload,
   plateServeEmbed,
+  removeConfirmButtons,
   formatBytes,
   hasCuratorRole,
   memberRoleIds,
@@ -199,4 +212,105 @@ test('plateServeEmbed degrades gracefully on missing fields', () => {
   assert.equal(embed.footer.text, 'From the community catalog');
   assert.equal(embed.image, undefined); // no preview upload -> no image
   assert.equal(embed.url, undefined); // no id -> no site link
+});
+
+// ----------------------------------------------- the /buildplate slash command
+
+test('the slash command is /buildplate with one required code option', () => {
+  assert.equal(SLASH_COMMANDS.length, 1);
+  const command = SLASH_COMMANDS[0].toJSON();
+  assert.equal(command.name, 'buildplate');
+  assert.equal(command.description, 'Show a community buildplate from the catalog');
+  assert.equal(command.options.length, 1);
+  assert.equal(command.options[0].name, 'code');
+  assert.equal(command.options[0].required, true);
+});
+
+test('parsePrefixedId splits prefixed customIds and refuses everything else', () => {
+  assert.deepEqual(parsePrefixedId('serve:DLY-0BN', SERVE_CUSTOM_ID_PREFIX), ['DLY-0BN']);
+  assert.deepEqual(
+    parsePrefixedId(`remove-confirm:111222333444555666:DLY-0BN`, REMOVE_CONFIRM_PREFIX),
+    ['111222333444555666', 'DLY-0BN']
+  );
+  assert.equal(parsePrefixedId(`remove:DLY-0BN`, SERVE_CUSTOM_ID_PREFIX), null); // wrong prefix
+  assert.equal(parsePrefixedId(`serve:`, SERVE_CUSTOM_ID_PREFIX), null); // empty payload
+  assert.equal(parsePrefixedId(undefined, SERVE_CUSTOM_ID_PREFIX), null);
+  assert.equal(parsePrefixedId(null, SERVE_CUSTOM_ID_PREFIX), null);
+});
+
+test('the customId prefixes never collide (confirm/cancel vs the plain remove)', () => {
+  assert.ok(!`${REMOVE_CONFIRM_PREFIX}1:2`.startsWith(REMOVE_CUSTOM_ID_PREFIX));
+  assert.ok(!REMOVE_CANCEL_ID.startsWith(REMOVE_CUSTOM_ID_PREFIX));
+});
+
+test('plateButtons builds the /buildplate row: site link, file, remove', () => {
+  const row = plateButtons('DLY-0BN', siteBaseForBranch('dev')).toJSON();
+  const [link, file, remove] = row.components;
+
+  assert.equal(link.style, 5); // Link
+  assert.equal(link.label, 'Open on the site');
+  assert.equal(link.url, 'https://apaceproject.github.io/dev/community.html#DLY-0BN');
+  assert.equal(file.style, 1); // Primary
+  assert.equal(file.label, 'Get file');
+  assert.equal(file.custom_id, 'serve:DLY-0BN');
+  assert.equal(remove.style, 4); // Danger
+  assert.equal(remove.label, 'Remove buildplate');
+  assert.equal(remove.custom_id, 'remove:DLY-0BN');
+});
+
+test('plateButtons links the site root for the main branch', () => {
+  const [link] = plateButtons('AAA-111', siteBaseForBranch('main')).toJSON().components;
+  assert.equal(link.url, 'https://apaceproject.github.io/community.html#AAA-111');
+});
+
+test('removeConfirmButtons carries the plate ID and the source message id', () => {
+  const row = removeConfirmButtons('DLY-0BN', '111222333444555666').toJSON();
+  const [confirm, cancel] = row.components;
+
+  assert.equal(confirm.style, 4); // Danger
+  assert.equal(confirm.label, 'Confirm removal');
+  assert.equal(confirm.custom_id, 'remove-confirm:111222333444555666:DLY-0BN');
+  assert.equal(cancel.style, 2); // Secondary
+  assert.equal(cancel.label, 'Cancel');
+  assert.equal(cancel.custom_id, 'remove-cancel');
+});
+
+test('the removal and slash replies say what they do', () => {
+  assert.match(REPLY_REMOVE_NO_ROLE, /only curators/i);
+  assert.match(REPLY_REMOVE_CANCELLED, /nothing was removed/i);
+  assert.match(
+    buildRemoveConfirmText('Desert Dirt House', 'DLY-0BN'),
+    /Remove "Desert Dirt House" \(`DLY-0BN`\).*plate file, the thumbnail and the catalog entry/
+  );
+  assert.match(REPLY_SLASH_BAD_CODE, /1BF-1H9/);
+});
+
+test('plateReplyPayload binds the preview upload when it has one', () => {
+  const entry = {
+    id: 'DLY-0BN',
+    name: 'Desert Dirt House',
+    thumbnail: 'https://raw.githubusercontent.com/ApaceProject/buildplates/dev/files/DLY-0BN.png',
+  };
+  const payload = plateReplyPayload(entry, siteBaseForBranch('dev'), Buffer.from('png bytes'));
+
+  assert.equal(payload.embeds[0].toJSON().image.url, 'attachment://preview.png');
+  assert.equal(payload.files.length, 1);
+  assert.equal(payload.files[0].name, 'preview.png');
+});
+
+test('plateReplyPayload falls back to the CDN thumbnail when the upload fails or is missing', () => {
+  const entry = {
+    id: 'DLY-0BN',
+    name: 'Desert Dirt House',
+    thumbnail: 'https://raw.githubusercontent.com/ApaceProject/buildplates/dev/files/DLY-0BN.png',
+  };
+  const payload = plateReplyPayload(entry, siteBaseForBranch('dev'), null);
+
+  assert.equal(payload.embeds[0].toJSON().image.url, entry.thumbnail);
+  assert.deepEqual(payload.files, []); // nothing rides along
+});
+
+test('plateReplyPayload with no thumbnail at all shows no image', () => {
+  const payload = plateReplyPayload({ id: 'AAA-111', name: 'X' }, siteBaseForBranch('dev'), null);
+  assert.equal(payload.embeds[0].toJSON().image, undefined);
 });

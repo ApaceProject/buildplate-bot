@@ -89,15 +89,51 @@ Replies: a missing/malformed ID gets the usage text; a non-curator gets
 buildplate … in the catalog" note; a failed catalog read or download is
 reported instead of silently half-serving.
 
+## `/buildplate` — the slash command
+
+The slash command is open to **everyone** — the catalog is public data.
+Anywhere in the guild:
+
+```
+/buildplate code: 1BF-1H9
+```
+
+The bot answers with the plate's **embed** — name (linked to its site page),
+description, type, price, tags, author, file size, approval date, the
+`XXX-XXX` community code, and the preview.png rendered inside the embed —
+and a row of **buttons at the bottom**:
+
+- **Open on the site** — a link button to the plate's page on the community
+  site (`community.html#<ID>`);
+- **Get file** — the `.buildplate` served ephemerally: only the clicker sees
+  it, the channel never spams;
+- **Remove buildplate** — curator role only. A non-curator gets an ephemeral
+  refusal; a curator first gets an explicit confirm/cancel pair, and
+  confirming deletes the plate file, the thumbnail and the catalog entry
+  from the catalog repository, then marks the embed Removed (red, no
+  buttons).
+
+The commands are registered on startup, guild-scoped through the intake
+channel's guild (they appear instantly); if that fails, globally (which can
+take up to an hour). This needs the `applications.commands` scope on the
+bot's invite (see Setup below). A failed registration is logged and the
+rest of the bot keeps working.
+
+Replies: a code that is not a community code at all gets an ephemeral usage
+note; an unknown ID gets the same "no buildplate … in the catalog" note as
+`!plate`.
+
 ## Setup
 
 ### Discord application
 
 1. Create an application at the Discord Developer Portal and add a bot to it.
 2. Copy the bot token into `DISCORD_TOKEN` in `.env`.
-3. Invite the bot with the `bot` scope and these permissions:
-   *View Channels*, *Send Messages*, *Embed Links*, *Attach Files*,
-   *Read Message History*.
+3. Invite the bot with the `bot` and `applications.commands` scopes and
+   these permissions: *View Channels*, *Send Messages*, *Embed Links*,
+   *Attach Files*, *Read Message History*. (`applications.commands`
+   registers `/buildplate`; without it the rest of the bot still works,
+   only the slash command never appears.)
 4. **Enable "MESSAGE CONTENT INTENT"** in the portal (Bot page → Privileged
    Gateway Intents). Without it Discord strips attachments from every
    message event and the intake silently does nothing. The bot only reads
@@ -229,10 +265,13 @@ plate validation (valid fixture, missing metadata fields, corrupt zip),
 byte-identical author injection, content fingerprints and duplicate
 detection (either hash matches, legacy entries hashed once, size
 prefilter, failed downloads), the GitHub Contents API client against a
-mocked fetch (newest-first index updates with one conflict retry, sha
-handling, branch field in every PUT), the catalog storage adapter against an
-injected fake client (exact paths and commit messages, absolute raw URLs,
-fingerprinted entries), and the bot's exact reply texts.
+mocked fetch (newest-first index updates with one conflict retry, index
+removals, file deletion with sha handling, branch field in every PUT and
+DELETE), the catalog storage adapter against an injected fake client
+(exact paths and commit messages, absolute raw URLs, fingerprinted
+entries, removal of file + thumbnail + index entry), and the bot's exact
+reply texts — including the `/buildplate` command definition, its button
+row and its removal confirmation.
 
 ## Project layout
 
@@ -242,8 +281,9 @@ src/id.js        community IDs (XXX-XXX): generate, normalize, collision-check
 src/hash.js      content fingerprints (sha256Hex) — duplicate prevention
 src/plate.js     .buildplate zip parsing, validation, preview, author injection
 src/github.js    GitHub Contents API client + raw public URLs
-src/storage.js   catalog storage: publish plates, thumbnails and index.json
-                 (fingerprinted entries + duplicate lookup)
-src/bot.js       the Discord client and the approval flow
+src/storage.js   catalog storage: publish and remove plates, thumbnails and
+                 index.json (fingerprinted entries + duplicate lookup)
+src/bot.js       the Discord client, the approval flow, the `!plate` command
+                 and the `/buildplate` slash command with its buttons
 scripts/check-gh.js  GitHub token, repository, branch and write round-trip check
 ```

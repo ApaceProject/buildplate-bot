@@ -17,6 +17,8 @@
 //
 // fetch is injectable (fetchImpl) so tests run without network.
 
+import { normalizeId } from './id.js';
+
 const GITHUB_API_BASE = 'https://api.github.com';
 const RAW_BASE = 'https://raw.githubusercontent.com';
 
@@ -65,6 +67,28 @@ export function addToIndex(index, entry) {
   const next = { ...previous };
   if (next.schemaVersion === undefined) next.schemaVersion = INDEX_SCHEMA_VERSION;
   next.plates = [entry, ...plates];
+  return next;
+}
+
+/**
+ * Removal helper — pure, exported for tests. The mirror of addToIndex: drops
+ * every plate entry whose ID normalizes to `id` (src/id.js — so any display
+ * form stored in the index matches), preserves every other entry and every
+ * unknown top-level field of the previous index untouched. A missing
+ * `plates` array (or a non-object index) simply yields an empty one — the
+ * removal commit then just rewrites what is effectively an empty catalog.
+ *
+ * @param {object} index the current index (may be missing plates/schemaVersion)
+ * @param {string} id the community ID to remove (any display form)
+ * @returns {object} the new index
+ */
+export function removeFromIndex(index, id) {
+  const previous = index === null || typeof index !== 'object' ? {} : index;
+  const plates = Array.isArray(previous.plates) ? previous.plates : [];
+  const target = normalizeId(id);
+  const next = { ...previous };
+  if (next.schemaVersion === undefined) next.schemaVersion = INDEX_SCHEMA_VERSION;
+  next.plates = target === null ? plates : plates.filter((plate) => normalizeId(plate?.id) !== target);
   return next;
 }
 
@@ -148,6 +172,38 @@ export function createGitHubClient({ token, repo, branch, fetchImpl = fetch }) {
     return response.status === 204 ? null : response.json();
   }
 
+  /**
+   * Shared read-modify-write cycle for index.json: fresh GET, build the next
+   * index with `buildNext`, PUT. ONE retry when a concurrent commit moved the
+   * file between our GET and our PUT (GitHub answers 409 or 422 then) — the
+   * retry re-reads both the file and its sha. Used by updateIndex (prepend)
+   * and updateIndexRemoval (drop).
+   *
+   * @param {(index: object) => object} buildNext
+   * @param {string} message commit message
+   */
+  async function commitIndex(buildNext, message) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      // Fresh GET on every attempt: the retry must re-read the sha.
+      const data = await request('GET', INDEX_PATH, { ref: branch });
+      const index =
+        data === null ? { schemaVersion: INDEX_SCHEMA_VERSION, plates: [] } : parseIndexBuffer(decodeContentFile(data, INDEX_PATH));
+      const body = {
+        message,
+        content: Buffer.from(`${JSON.stringify(buildNext(index), null, 2)}\n`, 'utf8').toString('base64'),
+        branch,
+        ...(data === null ? {} : { sha: data.sha }),
+      };
+      try {
+        await request('PUT', INDEX_PATH, { body });
+        return;
+      } catch (error) {
+        if ((error.status === 409 || error.status === 422) && attempt === 0) continue; // one retry
+        throw error;
+      }
+    }
+  }
+
   return {
     /** The bound repository ("owner/name") and branch. */
     repo,
@@ -189,6 +245,26 @@ export function createGitHubClient({ token, repo, branch, fetchImpl = fetch }) {
     },
 
     /**
+     * Deletes one file from the bound branch. Reads the current sha first,
+     * exactly like putFile; a file that does not exist (404) is NOT an
+     * error — removal is idempotent, so a stray entry the index lost, or a
+     * retry after a half-finished removal, both come back clean.
+     *
+     * @param {string} path repo-relative path
+     * @param {string} message commit message
+     * @returns {Promise<boolean>} true when a commit was made, false when the
+     *          file was already gone
+     */
+    async deleteFile(path, message) {
+      const current = await request('GET', path, { ref: branch });
+      if (current === null) return false;
+      await request('DELETE', path, {
+        body: { message, sha: current.sha, branch }, // branch: never the repo's default branch
+      });
+      return true;
+    },
+
+    /**
      * Prepends one plate entry to index.json (newest first) and commits it.
      * Read-modify-write with ONE retry when a concurrent commit moved the
      * file between our GET and our PUT (GitHub answers 409 or 422 then).
@@ -196,26 +272,21 @@ export function createGitHubClient({ token, repo, branch, fetchImpl = fetch }) {
      * @param {object} entry the new plate entry
      */
     async updateIndex(entry) {
-      const message = `community: add buildplate ${entry.id} ("${entry.name}")`;
-      for (let attempt = 0; attempt < 2; attempt++) {
-        // Fresh GET on every attempt: the retry must re-read the sha.
-        const data = await request('GET', INDEX_PATH, { ref: branch });
-        const index =
-          data === null ? { schemaVersion: INDEX_SCHEMA_VERSION, plates: [] } : parseIndexBuffer(decodeContentFile(data, INDEX_PATH));
-        const body = {
-          message,
-          content: Buffer.from(`${JSON.stringify(addToIndex(index, entry), null, 2)}\n`, 'utf8').toString('base64'),
-          branch,
-          ...(data === null ? {} : { sha: data.sha }),
-        };
-        try {
-          await request('PUT', INDEX_PATH, { body });
-          return;
-        } catch (error) {
-          if ((error.status === 409 || error.status === 422) && attempt === 0) continue; // one retry
-          throw error;
-        }
-      }
+      await commitIndex(
+        (index) => addToIndex(index, entry),
+        `community: add buildplate ${entry.id} ("${entry.name}")`
+      );
+    },
+
+    /**
+     * Drops one plate entry from index.json and commits the result — the
+     * catalog half of a removal (the files under files/ are deleted by
+     * deleteFile). Same read-modify-write-retry as updateIndex.
+     *
+     * @param {string} id the community ID to remove (any display form)
+     */
+    async updateIndexRemoval(id) {
+      await commitIndex((index) => removeFromIndex(index, id), `community: remove buildplate ${id}`);
     },
 
     /**

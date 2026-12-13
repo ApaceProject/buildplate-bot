@@ -269,5 +269,29 @@ export function createStorage(config, deps = {}) {
     return { fileUrl: file, thumbnailUrl: thumbnail };
   }
 
-  return { repo, branch, listUsedIds, publish, findDuplicate, findEntryById };
+  /**
+   * Removes one published buildplate from the catalog: deletes the plate
+   * file, the thumbnail and the index entry (three commits on the bound
+   * branch), serialized inside the same in-process index lock publish uses.
+   *
+   * Idempotent by design: a file that is already gone (404) is not an
+   * error, and the index commit filters by ID whatever it finds — a retry
+   * after a half-finished removal (or a stray file the index lost) comes
+   * back clean. Partial failures still throw, with the GitHub status.
+   *
+   * @param {string} id community ID in any display form (normalized here)
+   */
+  async function remove(id) {
+    const normalized = normalizeId(id);
+    if (normalized === null) {
+      throw new Error('remove needs a valid community ID (XXX-XXX, src/id.js).');
+    }
+    await withIndexLock(async () => {
+      await github.deleteFile(filePath(normalized), `community: remove buildplate file ${normalized}`);
+      await github.deleteFile(thumbnailPath(normalized), `community: remove buildplate thumbnail ${normalized}`);
+      await github.updateIndexRemoval(normalized);
+    });
+  }
+
+  return { repo, branch, listUsedIds, publish, remove, findDuplicate, findEntryById };
 }
