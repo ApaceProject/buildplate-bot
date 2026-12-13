@@ -333,6 +333,7 @@ test('when login is not configured, /auth/start answers 503 but the rest works',
 
   const health = await json(await fetch(`${ctx.base}/api/health`));
   assert.equal(health.login, false);
+  assert.deepEqual(health.loginMissing.sort(), ['DISCORD_CLIENT_SECRET', 'PUBLIC_API_BASE']);
 
   const fire = await fetch(`${ctx.base}/api/plates/DLY-0BN/fire`, { method: 'POST', headers: { 'X-Device-Key': 'u1' } });
   assert.equal(fire.status, 200);

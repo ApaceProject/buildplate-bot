@@ -218,8 +218,14 @@ export function createApiServer({ webConfig, store, storage, clientId, hooks, de
   const commentLimiter = createRateLimiter({ max: 10, windowMs: 60_000 });
   const submitLimiter = createRateLimiter({ max: 5, windowMs: 60_000 });
 
-  const loginEnabled =
-    clientId !== null && webConfig.discordClientSecret !== null && webConfig.publicApiBase !== null;
+  // What login needs and does not have — shown by /api/health so a
+  // half-configured deployment names its missing pieces itself.
+  const loginMissing = [
+    webConfig.publicApiBase === null ? 'PUBLIC_API_BASE' : null,
+    webConfig.discordClientSecret === null ? 'DISCORD_CLIENT_SECRET' : null,
+    clientId === null ? 'client-id (the bot application id at login)' : null,
+  ].filter((item) => item !== null);
+  const loginEnabled = loginMissing.length === 0;
 
   /** CORS origin echo when the request comes from the site. */
   function corsOrigin(req) {
@@ -521,7 +527,7 @@ export function createApiServer({ webConfig, store, storage, clientId, hooks, de
       }
 
       if (req.method === 'GET' && url.pathname === '/api/health') {
-        sendJson(res, 200, { ok: true, login: loginEnabled }, corsOrigin(req));
+        sendJson(res, 200, { ok: true, login: loginEnabled, loginMissing }, corsOrigin(req));
         return;
       }
 
