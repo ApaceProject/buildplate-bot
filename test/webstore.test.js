@@ -191,3 +191,44 @@ test('profile comments (the guestbook) are separate from plate comments', () => 
   assert.equal(store.deleteProfileComment(comment.id), true);
   assert.equal(store.listProfileComments('123456789012345678').length, 0);
 });
+
+test('usersCount counts accounts from their first sight, not logins', () => {
+  const store = freshStore();
+  assert.equal(store.usersCount(), 0);
+
+  store.ensureUser('123', '999');
+  assert.equal(store.usersCount(), 1);
+  store.ensureUser('456');
+  store.ensureUser('123', '999'); // ensureUser is idempotent — no double row
+  assert.equal(store.usersCount(), 2);
+  assert.equal(store.getUser('123').role, 'user'); // 999 is the owner, 123 is not
+  assert.equal(store.getUser('999') === null, true); // getUser never creates
+});
+
+test('accountActivity sums trophies given and comments written', () => {
+  const store = freshStore();
+  const empty = store.accountActivity('123');
+  assert.deepEqual(empty, { trophiesGiven: 0, plateComments: 0, profileComments: 0 });
+  assert.deepEqual(store.accountActivity(''), { trophiesGiven: 0, plateComments: 0, profileComments: 0 });
+
+  store.toggleTrophy('DLY-0BN', '123');
+  store.toggleTrophy('DLY-0BN', '123'); // toggle off again
+  store.toggleTrophy('DLY-0BN', '456'); // someone else's trophy, not 123's
+  store.toggleTrophy('1BF-1H9', '123'); // 123's second given trophy
+  const plateComment = store.addComment('DLY-0BN', { discordId: '123', authorName: 'Kot', body: 'Nice house!' });
+  const profileComment = store.addProfileComment('123456789012345678', {
+    discordId: '123',
+    authorName: 'Kot',
+    body: 'Great build!',
+  });
+
+  // Deleted comments stop counting as activity.
+  store.deleteComment(plateComment.id);
+  store.deleteProfileComment(profileComment.id);
+
+  assert.deepEqual(store.accountActivity('123'), { trophiesGiven: 1, plateComments: 0, profileComments: 0 });
+
+  store.addComment('DLY-0BN', { discordId: '123', authorName: 'Kot', body: 'Still nice!' });
+  store.addProfileComment('123456789012345678', { discordId: '123', authorName: 'Kot', body: 'Welcome!' });
+  assert.deepEqual(store.accountActivity('123'), { trophiesGiven: 1, plateComments: 1, profileComments: 1 });
+});

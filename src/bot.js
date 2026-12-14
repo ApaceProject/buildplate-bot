@@ -131,6 +131,9 @@ export const SLASH_VERSION_NAME = 'version';
 /** Name of the /restrict slash command: moderation from Discord. */
 export const SLASH_RESTRICT_NAME = 'restrict';
 
+/** Name of the /stats slash command: community-site accounts and a player's stats. */
+export const SLASH_STATS_NAME = 'stats';
+
 /** The restriction flavors /restrict and the report buttons can set. */
 export const RESTRICTION_KINDS = ['upload', 'comment', 'suspended'];
 
@@ -164,6 +167,8 @@ export const PROFILE_COMMENT_DELETE_PREFIX = 'pcomment-del:';
  * fallback. `/buildplate code:<XXX-XXX>` is open to EVERYONE: the catalog is
  * public data. Only the Remove button below the reply is curator-gated.
  * `/version` answers with the commit the deployed container was built from.
+ * `/stats [user:<@…>]` is public too — account counts and the same stats the
+ * site's author pages show.
  */
 export const SLASH_COMMANDS = [
   new SlashCommandBuilder()
@@ -178,6 +183,15 @@ export const SLASH_COMMANDS = [
   new SlashCommandBuilder()
     .setName(SLASH_VERSION_NAME)
     .setDescription('Show which build of the bot is running'),
+  new SlashCommandBuilder()
+    .setName(SLASH_STATS_NAME)
+    .setDescription('Community-site accounts, and a player\u2019s site stats')
+    .addUserOption((option) =>
+      option
+        .setName('user')
+        .setDescription('Whose stats — yourself when left out')
+        .setRequired(false)
+    ),
   new SlashCommandBuilder()
     .setName(SLASH_RESTRICT_NAME)
     .setDescription('Restrict an account from uploading, commenting, or entirely')
@@ -875,6 +889,92 @@ export async function startBot(config = loadConfig()) {
   }
 
   /**
+   * /stats [user] — how many accounts the community site has, whether one
+   * player already has one, and if so that player's stats: plates
+   * published, the fires/trophies/downloads on them, trophies given and
+   * comments written. Public data — the same numbers the site's author
+   * pages show — so no gating. "No account yet" is an answer, not an error:
+   * it means the player never signed in on the site.
+   *
+   * Fires are counted on the receiving side only — they are keyed by
+   * anonymous device key, so "fires given" cannot exist.
+   */
+  async function handleStatsCommand(interaction) {
+    await interaction.deferReply(); // the catalog read can exceed the ack window
+    const target = interaction.options.getUser('user') ?? interaction.user;
+    const totalAccounts = webStore.usersCount();
+    const account = webStore.getUser(target.id);
+
+    let authored = [];
+    try {
+      authored = (await storage.listEntries()).filter(
+        (entry) => entry?.author?.discordId === target.id
+      );
+    } catch (error) {
+      console.error('[bot] The catalog read for /stats failed:', error);
+      await interaction.editReply('Could not read the catalog (GitHub error). Try again in a moment.');
+      return;
+    }
+
+    // statsFor answers at most 100 ids per call — one author's catalog
+    // fits that with room to spare, but chunking keeps the sums honest.
+    const totals = { fire: 0, trophy: 0, downloads: 0 };
+    for (let i = 0; i < authored.length; i += 100) {
+      const stats = webStore.statsFor(authored.slice(i, i + 100).map((entry) => entry.id));
+      for (const entry of authored.slice(i, i + 100)) {
+        const plate = stats[entry.id];
+        if (plate === undefined) continue;
+        totals.fire += plate.fire;
+        totals.trophy += plate.trophy;
+        totals.downloads += plate.downloads;
+      }
+    }
+    const activity = webStore.accountActivity(target.id);
+
+    const sinceMs = account === null ? null : new Date(account.createdAt).getTime();
+    const sinceText =
+      account !== null && !Number.isNaN(sinceMs) ? `<t:${Math.floor(sinceMs / 1000)}:D>` : 'an unknown date';
+
+    const codeList = authored.slice(0, 10).map((entry) => `\`${entry.id}\``).join(', ');
+    const platesValue =
+      authored.length === 0
+        ? 'None yet'
+        : `${authored.length} — ${codeList}${authored.length > 10 ? ` … and ${authored.length - 10} more` : ''}`;
+
+    const embed = new EmbedBuilder()
+      .setColor(account === null ? COLORS.pending : COLORS.approved)
+      .setTitle(`${target.username} — community site`)
+      .setDescription(
+        totalAccounts === 1 ? 'The site has **1** account.' : `The site has **${totalAccounts}** accounts.`
+      )
+      .addFields(
+        account === null
+          ? {
+              name: 'Account',
+              value: 'None yet — sign in with Discord on the Community page to make one.',
+            }
+          : {
+              name: 'Account',
+              value: `Since ${sinceText}${account.role === 'admin' ? ' · **admin**' : ''}`,
+            },
+        { name: 'Plates published', value: platesValue },
+        {
+          name: 'On their plates',
+          value: `Fires: ${totals.fire} · Trophies: ${totals.trophy} · Downloads: ${totals.downloads}`,
+        },
+        {
+          name: 'Site activity',
+          value:
+            `Trophies given: ${activity.trophiesGiven} · Comments: ` +
+            `${activity.plateComments + activity.profileComments}` +
+            ` (${activity.plateComments} on plates, ${activity.profileComments} on profiles)`,
+        }
+      );
+
+    await interaction.editReply({ embeds: [embed] });
+  }
+
+  /**
    * Downloads one entry's thumbnail (its raw URL), or null when the entry
    * carries none or the download fails — a missing preview must never eat
    * the reply that carries the plate itself.
@@ -1483,6 +1583,10 @@ export async function startBot(config = loadConfig()) {
       }
       if (interaction.isChatInputCommand() && interaction.commandName === SLASH_BUILDPLATE_NAME) {
         await handleBuildplateCommand(interaction);
+        return;
+      }
+      if (interaction.isChatInputCommand() && interaction.commandName === SLASH_STATS_NAME) {
+        await handleStatsCommand(interaction);
         return;
       }
       if (interaction.isButton()) {

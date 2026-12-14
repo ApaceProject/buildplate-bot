@@ -138,6 +138,19 @@ export function createStorage(config, deps = {}) {
   }
 
   /**
+   * Every catalog entry, in index order. The raw plate objects, already
+   * filtered to plain objects — per-author stats and the whole-catalog
+   * listings read this and never need a second index download.
+   *
+   * @returns {Promise<object[]>} the catalog's plate entries
+   */
+  async function listEntries() {
+    return ((await github.getIndex()).plates ?? []).filter(
+      (plate) => plate !== null && typeof plate === 'object'
+    );
+  }
+
+  /**
    * Looks up ONE catalog entry by community ID — the command the site and
    * Discord links use (`!plate <ID>`, community.html#<ID>). The ID may be in
    * any display form; lookup normalizes (src/id.js), so `dly0bn`, `dly-0bn`
@@ -403,6 +416,7 @@ export function createStorage(config, deps = {}) {
     remove,
     findDuplicate,
     findEntryById,
+    listEntries,
     editMetadata,
     replaceFile,
     replaceThumbnail,

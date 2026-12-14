@@ -589,3 +589,41 @@ test('createStorage rejects configs without a branch or a repository', () => {
 test('createStorage without deps.github needs the token to build the real client', () => {
   assert.throws(() => createStorage({ branch: 'dev', githubRepo: REPO }), /token/);
 });
+
+test('listEntries returns every plate in index order, junk filtered out', async () => {
+  const first = buildIndexEntry({
+    id: '1BF-1H9',
+    meta: META,
+    author: AUTHOR,
+    file: 'files/1BF-1H9.buildplate',
+    thumbnail: 'files/1BF-1H9.png',
+    sizeBytes: 12,
+    sha256: 'a',
+    sourceSha256: 'b',
+  });
+  const second = buildIndexEntry({
+    id: 'DLY-0BN',
+    meta: META,
+    author: AUTHOR,
+    file: 'files/DLY-0BN.buildplate',
+    thumbnail: 'files/DLY-0BN.png',
+    sizeBytes: 15,
+    sha256: 'c',
+    sourceSha256: 'd',
+  });
+  const github = fakeGitHub({ index: { schemaVersion: 1, plates: [null, first, 'junk', second] } });
+  const storage = makeStorage(github);
+
+  const entries = await storage.listEntries();
+  assert.deepEqual(entries.map((entry) => entry.id), ['1BF-1H9', 'DLY-0BN']);
+  assert.equal(entries[0].author.discordId, '123');
+  assert.equal(github.calls.getIndex, 1);
+});
+
+test('listEntries on an empty or missing index is an empty array', async () => {
+  const seeded = makeStorage(fakeGitHub({ index: { schemaVersion: 1, plates: [] } }));
+  assert.deepEqual(await seeded.listEntries(), []);
+
+  const bare = makeStorage(fakeGitHub({})); // no index.json at all
+  assert.deepEqual(await bare.listEntries(), []);
+});

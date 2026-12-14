@@ -123,6 +123,31 @@ Replies: a code that is not a community code at all gets an ephemeral usage
 note; an unknown ID gets the same "no buildplate … in the catalog" note as
 `!plate`.
 
+## `/stats` — the community site in numbers
+
+Open to **everyone** — the same public numbers the site's author pages show:
+
+```
+/stats              → account count + your own account and stats
+/stats user: @who   → account count + that player's account and stats
+```
+
+The reply embed answers three things at once: how many **accounts** the
+community site has, whether the looked-up player **has one** (a row exists
+from their first sign-in on the site — "no account yet" means they never
+signed in, and is not an error), and if so **their stats**:
+
+- **Plates published** — their entries in the catalog, by community code;
+- **On their plates** — fires (likes), trophies and downloads, summed over
+  everything they published;
+- **Site activity** — trophies given and comments written (plate comments
+  and profile comments separately).
+
+Fires are keyed by anonymous device key, so "fires given" cannot exist —
+fires only count on the receiving side. Accounts made on the site are the
+only population of the count; a Discord account without a site login is
+not counted.
+
 ## Setup
 
 ### Discord application

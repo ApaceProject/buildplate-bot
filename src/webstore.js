@@ -182,6 +182,10 @@ export function createWebStore(dbPath) {
     userCount: db.prepare('SELECT COUNT(*) AS n FROM users'),
     userList: db.prepare('SELECT discord_id, role, restricted, created_at FROM users ORDER BY created_at DESC LIMIT 200'),
 
+    trophiesGivenBy: db.prepare('SELECT COUNT(*) AS n FROM reactions_trophy WHERE discord_id = ?'),
+    plateCommentsBy: db.prepare('SELECT COUNT(*) AS n FROM comments WHERE discord_id = ? AND deleted_at IS NULL'),
+    profileCommentsBy: db.prepare('SELECT COUNT(*) AS n FROM profile_comments WHERE discord_id = ? AND deleted_at IS NULL'),
+
     reportAdd: db.prepare('INSERT INTO reports (plate_id, reporter_id, reason, created_at) VALUES (?, ?, ?, ?)'),
     reportOpenByReporter: db.prepare(
       "SELECT 1 FROM reports WHERE plate_id = ? AND reporter_id = ? AND status = 'open'"
@@ -446,6 +450,27 @@ export function createWebStore(dbPath) {
     return stmts.userList.all().map(rowToUser);
   }
 
+  /** Total community-site accounts (a row exists from the first login on). */
+  function usersCount() {
+    return stmts.userCount.get().n;
+  }
+
+  /**
+   * What one account DID on the site: trophies given and comments written.
+   * Fires are keyed by anonymous device key, so they cannot be attributed
+   * to a Discord account — they only count on the receiving side.
+   */
+  function accountActivity(discordId) {
+    if (typeof discordId !== 'string' || discordId === '') {
+      return { trophiesGiven: 0, plateComments: 0, profileComments: 0 };
+    }
+    return {
+      trophiesGiven: stmts.trophiesGivenBy.get(discordId).n,
+      plateComments: stmts.plateCommentsBy.get(discordId).n,
+      profileComments: stmts.profileCommentsBy.get(discordId).n,
+    };
+  }
+
   /* ----------------------- reports ----------------------- */
 
   /**
@@ -571,6 +596,8 @@ export function createWebStore(dbPath) {
     setRole,
     setRestrictions,
     listUsers,
+    usersCount,
+    accountActivity,
     addReport,
     getReport,
     openReports,

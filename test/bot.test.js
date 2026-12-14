@@ -220,9 +220,9 @@ test('plateServeEmbed degrades gracefully on missing fields', () => {
 
 // ----------------------------------------------- the /buildplate slash command
 
-test('the slash commands are /buildplate (code option), /version and /restrict', () => {
-  assert.equal(SLASH_COMMANDS.length, 3);
-  const [buildplate, version, restrict] = SLASH_COMMANDS.map((command) => command.toJSON());
+test('the slash commands are /buildplate (code option), /version, /stats (user option) and /restrict', () => {
+  assert.equal(SLASH_COMMANDS.length, 4);
+  const [buildplate, version, stats, restrict] = SLASH_COMMANDS.map((command) => command.toJSON());
 
   assert.equal(buildplate.name, 'buildplate');
   assert.equal(buildplate.description, 'Show a community buildplate from the catalog');
@@ -233,6 +233,11 @@ test('the slash commands are /buildplate (code option), /version and /restrict',
   assert.equal(version.name, 'version');
   assert.equal(version.description, 'Show which build of the bot is running');
   assert.deepEqual(version.options, []); // nothing to configure
+
+  assert.equal(stats.name, 'stats');
+  assert.equal(stats.options.length, 1);
+  assert.equal(stats.options[0].name, 'user');
+  assert.equal(stats.options[0].required, false); // yourself when left out
 
   assert.equal(restrict.name, 'restrict');
   assert.equal(restrict.options.length, 2);
